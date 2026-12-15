@@ -13,27 +13,77 @@ the relevant weights, shapes, and control-flow decisions.
 
 ## What It Supports
 
-- ONNX `ModelProto` writing using a small built-in `prost` schema subset.
+- ONNX `ModelProto` writing using a small built-in `prost` schema subset (see
+  [Protobuf schema](#protobuf-schema)).
 - Embedded weights: one `model.onnx` file.
 - External weights: `model.onnx` plus a sidecar such as `model.onnx.data`.
-- Extra ONNX opset imports for non-default operator domains.
+- Extra ONNX opset imports for non-default operator domains. The default opset
+  is 18; helpers that need newer operators (e.g. `attention`, opset 24) raise
+  it automatically.
 - A typed graph builder with model inputs, outputs, value metadata,
   initializers, tensor-valued attributes, and raw node insertion.
-- Common op helpers:
-  - `Gemm` for Candle-style `Linear` (`x @ weight.T + bias`)
-  - `MatMul`
-  - dynamic binary ops: `Add`, `Sub`, `Mul`, `Div`, `Pow`
-  - activation/math ops: `PRelu`, `Relu`, `Sigmoid`, `Tanh`, `Sqrt`, `Erf`,
-    `Exp`, `Log`, `Neg`, portable exact `Gelu`
-  - shape/data movement ops: `Shape`, `Reshape`, `Flatten`, `Slice`, `Concat`,
-    `Transpose`, `Squeeze`, `Unsqueeze`, `Gather`, `Cast`
-  - reductions: `ReduceSum`, `ReduceMean`
-  - transformer-friendly `LayerNormalization`
-  - 1D `Conv` (`conv1d`)
-  - low-level `LSTM` helper
+- Op helpers that also track output shape metadata (rank plus static or
+  symbolic dims), so exported graph outputs are annotated the way
+  `onnx.checker` requires. See [Op coverage](#op-coverage).
 - Candle tensor-to-initializer conversion behind the default `candle` feature
   (see [Candle versions](#candle-versions)).
 - A `ToOnnx` trait for adding export implementations beside model/layer code.
+
+## Op coverage
+
+Every helper below is covered by the numerical parity suite
+(`tests/parity`): the candle reference and the exported graph run in ONNX
+Runtime must agree, and every exported model must pass `onnx.checker`
+(`full_check=True`).
+
+| Helper(s) | ONNX op(s) | Candle equivalent |
+|---|---|---|
+| `linear` | `Gemm(transB=1)` for rank-2 input; `MatMul` + `Add` for rank >= 3 | `candle_nn::Linear` |
+| `linear_matmul` | `Transpose(W)` + `MatMul` (+ `Add`) | `candle_nn::Linear` |
+| `matmul` | `MatMul` | `Tensor::matmul` (batched, broadcasting) |
+| `add`, `sub`, `mul`, `div`, `pow` | `Add`, `Sub`, `Mul`, `Div`, `Pow` | `broadcast_*` ops |
+| `relu`, `sigmoid`, `tanh`, `sqrt`, `exp`, `log`, `neg`, `erf` | same | same |
+| `gelu` / `gelu_erf` | decomposed `0.5·x·(1 + erf(x/√2))` | `Tensor::gelu_erf` |
+| `prelu` | `PRelu` | `candle_nn::PReLU` |
+| `softmax` | `Softmax` (opset >= 13 per-axis semantics) | `candle_nn::ops::softmax*` |
+| `layer_normalization` | `LayerNormalization` | `candle_nn::LayerNorm` |
+| `attention` + `AttentionOptions` | `Attention` (opset 24): MHA, GQA, causal, additive mask | scaled dot-product attention |
+| `conv1d`, `conv1d_with_options` | `Conv` (1D: padding, stride, dilation, groups) | `candle_nn::Conv1d` |
+| `lstm` + `lstm_params_from_ifgo` | `LSTM` (forward) | `candle_nn::LSTM` |
+| `reduce_sum[_axes]`, `reduce_mean[_axes]` | `ReduceSum`, `ReduceMean` (axes as input, opset 18) | `sum[_keepdim]`, `mean[_keepdim]` |
+| `reshape[_to]`, `flatten`, `transpose` | `Reshape`, `Flatten`, `Transpose` | `reshape`, `permute` |
+| `slice[_i64]` | `Slice` (negative indices, steps) | `narrow`, strided `index_select` |
+| `concat`, `squeeze[_axes]`, `unsqueeze[_axes]` | `Concat`, `Squeeze`, `Unsqueeze` | `cat`, `squeeze`, `unsqueeze` |
+| `gather` | `Gather` | `candle_nn::Embedding`, `index_select` |
+| `cast`, `shape`, `constant` | `Cast`, `Shape`, `Constant` | `to_dtype`, `dims` |
+| `dropout_eval_identity` | (no node) | inference-mode dropout |
+
+Anything else can be emitted with `OnnxGraph::add_node(Node::new(...))`.
+
+### Known gaps
+
+Not covered by helpers yet, roughly in order of how often transformer and CNN
+exports need them:
+
+- Transformers: `RMSNormalization` (opset 23), SiLU/SwiGLU helpers,
+  tanh-approximate GELU, rotary embeddings (`RotaryEmbedding`, opset 23, or a
+  decomposed form), mask construction (`Where`, `Equal`, `Expand`, `Range`,
+  `ConstantOfShape`, `Trilu`), `Max`/`Min`/`Clip`, `ReduceMax`, `Split`,
+  `LogSoftmax`, and KV-cache input/output conventions.
+- CNNs: 2D `Conv`, `ConvTranspose`, pooling (`MaxPool`, `AveragePool`,
+  `GlobalAveragePool`), `BatchNormalization`, `GroupNormalization`,
+  `InstanceNormalization`, `Resize`, `Pad`.
+- Bidirectional LSTM (the raw `lstm` helper accepts a direction, but
+  `lstm_params_from_ifgo` only builds single-direction weights), `GRU`.
+
+### Non-goals
+
+- Tracing or automatically exporting arbitrary Rust `forward` code.
+- Control flow (`If`, `Loop`, `Scan`) and subgraphs.
+- Quantized export (`QuantizeLinear`/`DequantizeLinear`, QDQ, `QLinear*`).
+- Training graphs.
+- f16/bf16 conversion in `tensor_to_initializer`. Pre-packed low-precision
+  bytes can still be written with `TensorData::from_raw`.
 
 ## Scope
 
@@ -84,8 +134,59 @@ cargo build
 cargo test
 ```
 
-The tests build small ONNX models, serialize them, decode the protobuf again,
-and check embedded and external initializer behavior.
+The default run builds and serializes every graph. Structural tests in
+`tests/onnx_build.rs` decode the protobuf again and check initializers, opsets
+and shape annotations, and doctests run too.
+
+### Numerical parity
+
+`tests/parity` compares a candle CPU forward pass with the exported graph on
+opt-in backends:
+
+```bash
+# ONNX Runtime via the `ort` crate (downloads prebuilt ORT binaries at build time)
+cargo test --features ort-parity --test parity
+
+# candle-onnx: re-decode with the full ONNX schema (byte-identical re-encode required),
+# then evaluate with candle_onnx::simple_eval. Needs `protoc`.
+cargo test --features candle-onnx-roundtrip --test parity
+```
+
+Tolerances are bit-exact for data movement, `atol=1e-5, rtol=1e-4` for most f32
+graphs, and `1e-4/1e-3` for LSTM and the transformer block. Graphs that
+candle-onnx cannot evaluate correctly yet, even though ONNX Runtime and
+`onnx.checker` accept them, are listed with reasons in
+`CANDLE_ONNX_KNOWN_ISSUES` in `tests/parity/harness.rs`.
+
+### onnx.checker
+
+```bash
+CANDLE_ONNX_EXPORT_DUMP_DIR=target/onnx-models cargo test --features ort-parity --test parity
+uv run --with onnx scripts/check_models.py target/onnx-models   # or: pip install onnx
+```
+
+CI (`.github/workflows/candle-onnx-export.yml`) runs all of the above.
+
+## Protobuf schema
+
+The crate writes ONNX with a small hand-written `prost` subset of `onnx.proto`
+(`src/proto.rs`) instead of generating code from candle-onnx's
+`onnx.proto3`. The reasons:
+
+- No `protoc`/`prost-build` at build time. candle-onnx needs `protoc`, which is
+  a common installation problem and unnecessary for a write-only exporter.
+- The subset only covers what export needs: model, graph, node, attribute,
+  tensor, value info, external data and opset imports. It is small enough to
+  review.
+- Field numbers and types match upstream ONNX. The `candle-onnx-roundtrip`
+  parity backend decodes every exported model with the full generated schema
+  and requires a byte-identical re-encode, so nothing is dropped or
+  reinterpreted.
+
+If a shared schema crate is ever split out of candle-onnx (for example with
+pre-generated code so neither crate needs `protoc`), this module can be
+replaced by it without API changes. `proto` is `#[doc(hidden)]` for that
+reason.
 
 ## Simple Example
 

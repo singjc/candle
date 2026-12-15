@@ -53,6 +53,19 @@
 //! Full model exporters usually live beside the model definition. They can use [`ExportContext`]
 //! to build scoped names and [`ops`] to add common ONNX nodes while preserving enough type/shape
 //! metadata for readable graph outputs.
+//!
+//! # Cargo features
+//!
+//! - `candle` (default): `candle::tensor_to_initializer` for converting Candle tensors. Disable
+//!   it to use the graph builder without depending on `candle-core` (e.g. from a project pinned
+//!   to a different candle release).
+//! - `ort-parity`, `candle-onnx-roundtrip`: test-only backends for the numerical parity suite in
+//!   `tests/parity` (ONNX Runtime and candle-onnx respectively).
+//!
+//! # Scope
+//!
+//! Inference graphs built from the helpers in [`ops`] plus raw [`Node`]s. There is no tracing,
+//! control flow (`If`/`Loop`/`Scan`), quantization, or training-graph support.
 
 mod dtype;
 mod error;
