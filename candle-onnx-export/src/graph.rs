@@ -281,7 +281,14 @@ impl OnnxGraph {
         let value = Value::new(
             tensor.name.clone(),
             tensor.elem_type,
-            Shape::from_dims(tensor.dims.iter().copied().map(Dim::Fixed).collect::<Vec<_>>()),
+            Shape::from_dims(
+                tensor
+                    .dims
+                    .iter()
+                    .copied()
+                    .map(Dim::Fixed)
+                    .collect::<Vec<_>>(),
+            ),
         );
         self.add_initializer(tensor);
         value
@@ -333,7 +340,6 @@ impl OnnxGraph {
         self.required_opset_version
     }
 
-
     /// Returns graph initializers.
     pub fn initializers(&self) -> &[Initializer] {
         &self.initializers
@@ -361,20 +367,19 @@ impl OnnxGraph {
     pub fn to_model_proto(&self, options: &ExportOptions) -> ModelProto {
         let opset_version = self
             .required_opset_version
-            .map_or(options.opset_version, |required| options.opset_version.max(required));
+            .map_or(options.opset_version, |required| {
+                options.opset_version.max(required)
+            });
         let mut opset_import = vec![OperatorSetIdProto {
             domain: String::new(),
             version: opset_version,
         }];
-        opset_import.extend(
-            options
-                .extra_opsets
-                .iter()
-                .map(|(domain, version)| OperatorSetIdProto {
-                    domain: domain.clone(),
-                    version: *version,
-                }),
-        );
+        opset_import.extend(options.extra_opsets.iter().map(|(domain, version)| {
+            OperatorSetIdProto {
+                domain: domain.clone(),
+                version: *version,
+            }
+        }));
 
         ModelProto {
             ir_version: options.ir_version,
@@ -500,7 +505,9 @@ fn value_to_proto(value: &Value) -> ValueInfoProto {
 fn dim_to_proto(dim: &Dim) -> tensor_shape_proto::Dimension {
     let value = match dim {
         Dim::Fixed(value) => Some(tensor_shape_proto::dimension::Value::DimValue(*value)),
-        Dim::Symbol(value) => Some(tensor_shape_proto::dimension::Value::DimParam(value.clone())),
+        Dim::Symbol(value) => Some(tensor_shape_proto::dimension::Value::DimParam(
+            value.clone(),
+        )),
         Dim::Unknown => None,
     };
 

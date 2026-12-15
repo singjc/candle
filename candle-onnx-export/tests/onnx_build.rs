@@ -45,7 +45,10 @@ fn embedded_export_writes_initializers_into_model_proto() -> candle_onnx_export:
     assert_eq!(graph.node.len(), 1);
     assert_eq!(graph.node[0].op_type, "Gemm");
     assert_eq!(graph.initializer.len(), 2);
-    assert!(graph.initializer.iter().all(|tensor| !tensor.raw_data.is_empty()));
+    assert!(graph
+        .initializer
+        .iter()
+        .all(|tensor| !tensor.raw_data.is_empty()));
     assert!(graph
         .initializer
         .iter()
@@ -78,11 +81,14 @@ fn external_export_writes_sidecar_data_file() -> candle_onnx_export::Result<()> 
     let model = ModelProto::decode(bytes.as_slice())?;
     let graph = model.graph.expect("graph");
     assert_eq!(graph.initializer.len(), 2);
-    assert!(graph.initializer.iter().all(|tensor| tensor.raw_data.is_empty()));
     assert!(graph
         .initializer
         .iter()
-        .all(|tensor| tensor.external_data.iter().any(|entry| entry.key == "location")));
+        .all(|tensor| tensor.raw_data.is_empty()));
+    assert!(graph.initializer.iter().all(|tensor| tensor
+        .external_data
+        .iter()
+        .any(|entry| entry.key == "location")));
 
     Ok(())
 }

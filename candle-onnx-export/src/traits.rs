@@ -92,7 +92,12 @@ impl<'a> ExportContext<'a> {
 
     /// Convenience helper for a symbolic model input shape.
     pub fn symbolic_shape(names: &[&str]) -> Shape {
-        Shape::from_dims(names.iter().map(|name| Dim::from(*name)).collect::<Vec<_>>())
+        Shape::from_dims(
+            names
+                .iter()
+                .map(|name| Dim::from(*name))
+                .collect::<Vec<_>>(),
+        )
     }
 }
 

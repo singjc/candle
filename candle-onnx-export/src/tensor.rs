@@ -65,7 +65,12 @@ impl TensorData {
 
     /// Creates an `UINT8` initializer from `u8` values.
     pub fn from_u8(name: impl Into<String>, dims: &[i64], values: &[u8]) -> Result<Self> {
-        Self::from_raw(name, TensorElementType::Uint8, dims.to_vec(), values.to_vec())
+        Self::from_raw(
+            name,
+            TensorElementType::Uint8,
+            dims.to_vec(),
+            values.to_vec(),
+        )
     }
 
     /// Creates an `INT8` initializer from `i8` values.

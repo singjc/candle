@@ -127,7 +127,13 @@ where
     let lhs_operand = Operand::from(lhs);
     let rhs_operand = rhs.into();
     let output = value_like(output_name, &[&lhs_operand, &rhs_operand]);
-    add_plain_node(graph, "MatMul", &[lhs_operand, rhs_operand], &output, Vec::new());
+    add_plain_node(
+        graph,
+        "MatMul",
+        &[lhs_operand, rhs_operand],
+        &output,
+        Vec::new(),
+    );
     Ok(output)
 }
 
@@ -238,8 +244,13 @@ pub fn neg(graph: &mut OnnxGraph, input: Value, output_name: &str) -> Result<Val
 pub fn softmax(graph: &mut OnnxGraph, input: Value, axis: i64, output_name: &str) -> Result<Value> {
     let output = Value::new(output_name, input.elem_type, input.shape.clone());
     let node_name = graph.unique_name("softmax");
-    let node = Node::new(node_name, "Softmax", vec![input.name], vec![output.name.clone()])
-        .with_attr(Attribute::int("axis", axis));
+    let node = Node::new(
+        node_name,
+        "Softmax",
+        vec![input.name],
+        vec![output.name.clone()],
+    )
+    .with_attr(Attribute::int("axis", axis));
     graph.add_node(node);
     Ok(output)
 }
@@ -333,26 +344,39 @@ pub fn cast(
 ) -> Result<Value> {
     let output = Value::new(output_name, to, input.shape.clone());
     let node_name = graph.unique_name("cast");
-    let node = Node::new(node_name, "Cast", vec![input.name], vec![output.name.clone()])
-        .with_attr(Attribute::int("to", to.as_i32() as i64));
+    let node = Node::new(
+        node_name,
+        "Cast",
+        vec![input.name],
+        vec![output.name.clone()],
+    )
+    .with_attr(Attribute::int("to", to.as_i32() as i64));
     graph.add_node(node);
     Ok(output)
 }
 
 /// Adds a `Constant` node with a tensor-valued attribute.
-pub fn constant(
-    graph: &mut OnnxGraph,
-    tensor: TensorData,
-    output_name: &str,
-) -> Result<Value> {
+pub fn constant(graph: &mut OnnxGraph, tensor: TensorData, output_name: &str) -> Result<Value> {
     let output = Value::new(
         output_name,
         tensor.elem_type,
-        Shape::from_dims(tensor.dims.iter().copied().map(Dim::Fixed).collect::<Vec<_>>()),
+        Shape::from_dims(
+            tensor
+                .dims
+                .iter()
+                .copied()
+                .map(Dim::Fixed)
+                .collect::<Vec<_>>(),
+        ),
     );
     let node_name = graph.unique_name("constant");
-    let node = Node::new(node_name, "Constant", Vec::<String>::new(), vec![output.name.clone()])
-        .with_attr(Attribute::tensor("value", tensor));
+    let node = Node::new(
+        node_name,
+        "Constant",
+        Vec::<String>::new(),
+        vec![output.name.clone()],
+    )
+    .with_attr(Attribute::tensor("value", tensor));
     graph.add_node(node);
     Ok(output)
 }
@@ -380,12 +404,7 @@ pub fn shape(graph: &mut OnnxGraph, input: Value, output_name: &str) -> Result<V
 }
 
 /// Adds a `Reshape` node using an existing shape operand.
-pub fn reshape<S>(
-    graph: &mut OnnxGraph,
-    input: Value,
-    shape: S,
-    output_name: &str,
-) -> Result<Value>
+pub fn reshape<S>(graph: &mut OnnxGraph, input: Value, shape: S, output_name: &str) -> Result<Value>
 where
     S: Into<Operand>,
 {
@@ -416,16 +435,16 @@ pub fn reshape_to(
 }
 
 /// Adds a `Flatten` node.
-pub fn flatten(
-    graph: &mut OnnxGraph,
-    input: Value,
-    axis: i64,
-    output_name: &str,
-) -> Result<Value> {
+pub fn flatten(graph: &mut OnnxGraph, input: Value, axis: i64, output_name: &str) -> Result<Value> {
     let output = Value::new(output_name, input.elem_type, Shape::unknown());
     let node_name = graph.unique_name("flatten");
-    let node = Node::new(node_name, "Flatten", vec![input.name], vec![output.name.clone()])
-        .with_attr(Attribute::int("axis", axis));
+    let node = Node::new(
+        node_name,
+        "Flatten",
+        vec![input.name],
+        vec![output.name.clone()],
+    )
+    .with_attr(Attribute::int("axis", axis));
     graph.add_node(node);
     Ok(output)
 }
@@ -658,7 +677,13 @@ pub fn reduce_sum_axes(
 ) -> Result<Value> {
     let axes_name = graph.unique_name("reduce_sum_axes");
     graph.add_initializer(TensorData::vec_i64(axes_name.clone(), axes)?);
-    reduce_sum(graph, input, Some(Operand::named(axes_name)), keepdims, output_name)
+    reduce_sum(
+        graph,
+        input,
+        Some(Operand::named(axes_name)),
+        keepdims,
+        output_name,
+    )
 }
 
 /// Adds a `ReduceMean` node using an optional axes operand.
@@ -831,13 +856,7 @@ fn unary_like(
     output_name: &str,
 ) -> Result<Value> {
     let output = Value::new(output_name, input.elem_type, input.shape.clone());
-    add_plain_node(
-        graph,
-        op_type,
-        &[Operand::from(input)],
-        &output,
-        Vec::new(),
-    );
+    add_plain_node(graph, op_type, &[Operand::from(input)], &output, Vec::new());
     Ok(output)
 }
 
@@ -878,10 +897,7 @@ fn reduce_like(
         op_type,
         &inputs,
         &output,
-        vec![Attribute::int(
-            "keepdims",
-            if keepdims { 1 } else { 0 },
-        )],
+        vec![Attribute::int("keepdims", if keepdims { 1 } else { 0 })],
     );
     Ok(output)
 }
