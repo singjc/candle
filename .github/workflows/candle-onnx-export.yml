@@ -91,7 +91,7 @@ jobs:
         with:
           workspaces: candle-onnx-export
       - name: Cache ONNX Runtime binaries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ort.pyke.io
           key: ort-${{ runner.os }}-${{ hashFiles('candle-onnx-export/Cargo.toml') }}
