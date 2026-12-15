@@ -4,7 +4,7 @@
 Usage (no global install needed):
 
     CANDLE_ONNX_EXPORT_DUMP_DIR=target/onnx-models \
-        cargo test --features ort-parity --test ort_parity
+        cargo test --features ort-parity --test parity
     uv run --with onnx scripts/check_models.py target/onnx-models
 
 Exits non-zero if any model fails the checker or if the directory has no models.

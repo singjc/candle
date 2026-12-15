@@ -29,12 +29,18 @@ ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, fea
     "api-24",
 ] }
 
+# Only used by the `candle-onnx-roundtrip` parity backend: re-reads exported models with the full
+# upstream ONNX protobuf schema and evaluates them with `candle_onnx::simple_eval`. Requires `protoc`.
+candle-onnx = { path = "../candle-onnx", version = "0.11.0", optional = true }
+
 [features]
 default = ["candle"]
 # Candle `Tensor` -> ONNX initializer conversion (`candle_onnx_export::candle`).
 candle = ["dep:candle-core"]
 # Run numerical parity tests against ONNX Runtime (downloads prebuilt ORT binaries at build time).
 ort-parity = ["dep:ort", "candle"]
+# Also check exported models against candle-onnx (full-schema decode + `simple_eval`).
+candle-onnx-roundtrip = ["dep:candle-onnx", "candle"]
 
 [dev-dependencies]
 candle-core = { path = "../candle-core", package = "candle-core", version = "0.11.0" }
@@ -42,9 +48,9 @@ candle-nn = { path = "../candle-nn", version = "0.11.0" }
 tempfile = "3.10"
 
 [[test]]
-name = "ort_parity"
-path = "tests/ort_parity/main.rs"
-required-features = ["ort-parity"]
+name = "parity"
+path = "tests/parity/main.rs"
+required-features = ["candle"]
 
 [[example]]
 name = "simple_mlp"

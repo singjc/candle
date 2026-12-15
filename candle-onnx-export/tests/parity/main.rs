@@ -1,14 +1,16 @@
-//! Numerical parity tests: candle forward pass vs. ONNX Runtime on the exported graph.
+//! Numerical parity tests: candle forward pass vs. runtimes executing the exported graph.
 //!
-//! These tests need ONNX Runtime and are gated behind the `ort-parity` feature:
+//! Backends are opt-in features (see `harness.rs`):
 //!
 //! ```text
-//! cargo test --features ort-parity --test ort_parity
+//! cargo test --features ort-parity --test parity                        # ONNX Runtime
+//! cargo test --features candle-onnx-roundtrip --test parity             # candle-onnx (needs protoc)
+//! cargo test --features ort-parity,candle-onnx-roundtrip --test parity  # both
 //! ```
 //!
 //! Each case builds a small candle computation, runs it with candle on CPU, exports the
-//! equivalent graph with `candle-onnx-export`, runs that graph through ONNX Runtime, and compares
-//! outputs (see `harness::Tol` for tolerances).
+//! equivalent graph with `candle-onnx-export`, runs it through every enabled backend, and
+//! compares outputs (see `harness::Tol` for tolerances).
 //!
 //! Set `CANDLE_ONNX_EXPORT_DUMP_DIR=<dir>` to also write every exported model to `<dir>` so that
 //! `scripts/check_models.py` can run `onnx.checker` (with full shape inference) over them.

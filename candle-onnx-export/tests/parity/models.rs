@@ -2,14 +2,16 @@
 
 use candle_core::{Module, Tensor};
 use candle_onnx_export::{
-    candle::tensor_to_initializer, ops, ops::AttentionOptions, Dim, ExportOptions, OnnxGraph,
-    Shape, TensorElementType, WeightFormat,
+    candle::tensor_to_initializer, ops, ops::AttentionOptions, Dim, OnnxGraph, Shape,
+    TensorElementType,
 };
+#[cfg(feature = "ort-parity")]
+use candle_onnx_export::{ExportOptions, WeightFormat};
 
+#[cfg(feature = "ort-parity")]
+use crate::harness::{assert_matches, dump_dir, options_for, run_ort_file};
 use crate::{
-    harness::{
-        assert_matches, check, det_tensor, dump_dir, options_for, run_ort_file, TestResult, Tol,
-    },
+    harness::{check, det_tensor, TestResult, Tol},
     nn::{sdpa_reference, AttnCfg},
 };
 
@@ -64,6 +66,7 @@ fn mlp_matches_candle() -> TestResult {
 }
 
 /// Same MLP saved with every initializer in a `.onnx.data` sidecar and loaded from disk.
+#[cfg(feature = "ort-parity")]
 #[test]
 fn mlp_external_weights_round_trip() -> TestResult {
     let model = mlp()?;
