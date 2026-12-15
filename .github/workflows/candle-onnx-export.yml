@@ -25,6 +25,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # The repo's .cargo/config.toml builds with `-C target-cpu=native`. Combined with
+  # rust-cache, artifacts built on one runner CPU (e.g. AVX-512) get restored on
+  # another and proc-macros die with SIGILL. Portable codegen keeps the cache valid.
+  RUSTFLAGS: ""
 
 defaults:
   run:
