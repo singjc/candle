@@ -474,6 +474,77 @@ pub fn gelu_erf(graph: &mut OnnxGraph, input: Value, output_name: &str) -> Resul
     mul(graph, weighted, half, output_name)
 }
 
+/// Adds tanh-approximate GELU, matching Candle's `Tensor::gelu` (the default `Activation::Gelu`
+/// in many candle-transformers models), decomposed into primitive ops:
+/// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
+///
+/// Use [`gelu`] / [`gelu_erf`] for the exact erf form (`Tensor::gelu_erf`).
+pub fn gelu_tanh(graph: &mut OnnxGraph, input: Value, output_name: &str) -> Result<Value> {
+    let coeff = scalar_f32_initializer(graph, "gelu_tanh_coeff", 0.044715)?;
+    let scale = scalar_f32_initializer(
+        graph,
+        "gelu_tanh_sqrt_2_over_pi",
+        (2.0f32 / std::f32::consts::PI).sqrt(),
+    )?;
+    let one = scalar_f32_initializer(graph, "gelu_tanh_one", 1.0)?;
+    let half = scalar_f32_initializer(graph, "gelu_tanh_half", 0.5)?;
+
+    let n = |graph: &mut OnnxGraph, p: &str| graph.unique_name(p);
+    let x2_name = n(graph, "gelu_tanh_x2");
+    let x2 = mul(graph, input.clone(), input.clone(), &x2_name)?;
+    let x3_name = n(graph, "gelu_tanh_x3");
+    let x3 = mul(graph, x2, input.clone(), &x3_name)?;
+    let cx3_name = n(graph, "gelu_tanh_cx3");
+    let cx3 = mul(graph, x3, coeff, &cx3_name)?;
+    let inner_name = n(graph, "gelu_tanh_inner");
+    let inner = add(graph, input.clone(), cx3, &inner_name)?;
+    let scaled_name = n(graph, "gelu_tanh_scaled");
+    let scaled = mul(graph, inner, scale, &scaled_name)?;
+    let t_name = n(graph, "gelu_tanh_t");
+    let t = tanh(graph, scaled, &t_name)?;
+    let cdf_name = n(graph, "gelu_tanh_cdf");
+    let cdf = add(graph, t, one, &cdf_name)?;
+    let weighted_name = n(graph, "gelu_tanh_weighted");
+    let weighted = mul(graph, input, cdf, &weighted_name)?;
+    mul(graph, weighted, half, output_name)
+}
+
+/// Adds SiLU / Swish, `x * sigmoid(x)`, matching Candle's `Tensor::silu`.
+pub fn silu(graph: &mut OnnxGraph, input: Value, output_name: &str) -> Result<Value> {
+    let sig_name = graph.unique_name("silu_sigmoid");
+    let sig = sigmoid(graph, input.clone(), &sig_name)?;
+    mul(graph, input, sig, output_name)
+}
+
+/// Adds RMS normalization over the last axis, matching `candle_nn::RmsNorm`:
+/// `x / sqrt(mean(x^2, axis=-1) + epsilon) * scale`.
+///
+/// This is decomposed into opset-18 primitives (`Mul`, `ReduceMean`, `Add`, `Sqrt`, `Div`) so it
+/// runs on runtimes without the opset-23 `RMSNormalization` operator.
+pub fn rms_normalization<S>(
+    graph: &mut OnnxGraph,
+    input: Value,
+    scale: S,
+    epsilon: f32,
+    output_name: &str,
+) -> Result<Value>
+where
+    S: Into<Operand>,
+{
+    let eps = scalar_f32_initializer(graph, "rms_norm_eps", epsilon)?;
+    let sq_name = graph.unique_name("rms_norm_sq");
+    let sq = mul(graph, input.clone(), input.clone(), &sq_name)?;
+    let mean_name = graph.unique_name("rms_norm_mean");
+    let mean = reduce_mean_axes(graph, sq, &[-1], true, &mean_name)?;
+    let var_name = graph.unique_name("rms_norm_var");
+    let var = add(graph, mean, eps, &var_name)?;
+    let rms_name = graph.unique_name("rms_norm_rms");
+    let rms = sqrt(graph, var, &rms_name)?;
+    let normed_name = graph.unique_name("rms_norm_normed");
+    let normed = div(graph, input, rms, &normed_name)?;
+    mul(graph, normed, scale, output_name)
+}
+
 /// Adds a `Cast` node.
 pub fn cast(
     graph: &mut OnnxGraph,

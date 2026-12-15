@@ -350,6 +350,14 @@ const CANDLE_ONNX_KNOWN_ISSUES: &[(&str, &str)] = &[
         "ReduceMean reads axes only from the pre-opset-18 attribute and ignores the axes input",
     ),
     (
+        "rms_norm",
+        "ReduceMean reads axes only from the pre-opset-18 attribute and ignores the axes input",
+    ),
+    (
+        "half_initializer_bf16",
+        "BFLOAT16 initializers are rejected (`unsupported 'value' data-type Bfloat16`)",
+    ),
+    (
         "slice_steps_without_axes",
         "Slice treats the empty-name placeholder for omitted `axes` as a real input",
     ),

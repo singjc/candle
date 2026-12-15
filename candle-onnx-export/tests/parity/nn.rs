@@ -220,6 +220,23 @@ fn layer_norm_with_and_without_bias() -> TestResult {
     Ok(())
 }
 
+/// Decomposed RMSNorm vs `candle_nn::RmsNorm` (the fused candle kernel).
+#[test]
+fn rms_norm_matches_candle() -> TestResult {
+    let x = det_tensor(&[2, 5, 8], 65, 3.0)?;
+    let w = (det_tensor(&[8], 66, 0.5)? + 1.0)?;
+    let eps = 1e-6;
+    let expected = candle_nn::RmsNorm::new(w.clone(), eps).forward(&x)?;
+
+    let mut graph = OnnxGraph::new("rms_norm");
+    let x_in = input_like(&mut graph, "x", &x);
+    graph.add_initializer(tensor_to_initializer("norm.weight", &w)?);
+    let y = ops::rms_normalization(&mut graph, x_in, "norm.weight", eps as f32, "y")?;
+    assert_eq!(y.shape.dims.len(), 3);
+    graph.add_output(y);
+    check("rms_norm", &graph, &[("x", &x)], &expected, Tol::F32)
+}
+
 #[test]
 fn reductions() -> TestResult {
     let x = det_tensor(&[2, 3, 4], 64, 2.0)?;

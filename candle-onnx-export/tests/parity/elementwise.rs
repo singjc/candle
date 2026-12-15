@@ -87,7 +87,7 @@ fn unary_ops() -> TestResult {
     let x = det_tensor(&[3, 5], 30, 3.0)?;
     let x_pos = (x.abs()? + 0.05)?;
 
-    let cases: [(&str, UnaryOp, &Tensor, Tensor); 10] = [
+    let cases: [(&str, UnaryOp, &Tensor, Tensor); 12] = [
         ("relu", ops::relu, &x, x.relu()?),
         ("sigmoid", ops::sigmoid, &x, candle_nn::ops::sigmoid(&x)?),
         ("tanh", ops::tanh, &x, x.tanh()?),
@@ -96,6 +96,8 @@ fn unary_ops() -> TestResult {
         ("erf", ops::erf, &x, x.erf()?),
         ("gelu", ops::gelu, &x, x.gelu_erf()?),
         ("gelu_erf", ops::gelu_erf, &x, x.gelu_erf()?),
+        ("gelu_tanh", ops::gelu_tanh, &x, x.gelu()?),
+        ("silu", ops::silu, &x, x.silu()?),
         ("sqrt", ops::sqrt, &x_pos, x_pos.sqrt()?),
         ("log", ops::log, &x_pos, x_pos.log()?),
     ];
@@ -131,4 +133,34 @@ fn prelu_per_channel() -> TestResult {
         &expected,
         Tol::F32,
     )
+}
+
+/// Half-precision initializers: `tensor_to_initializer` writes f16/bf16 raw bytes, which the
+/// graph upcasts with `Cast` before use.
+#[test]
+fn half_precision_initializers() -> TestResult {
+    let x = det_tensor(&[3, 4], 41, 2.0)?;
+    let w32 = det_tensor(&[4], 42, 1.5)?;
+    for (dtype, name) in [
+        (candle_core::DType::F16, "f16"),
+        (candle_core::DType::BF16, "bf16"),
+    ] {
+        let case = format!("half_initializer_{name}");
+        let w = w32.to_dtype(dtype)?;
+        let expected = x.broadcast_mul(&w.to_dtype(candle_core::DType::F32)?)?;
+
+        let mut graph = OnnxGraph::new(case.clone());
+        let x_in = input_like(&mut graph, "x", &x);
+        let w_v = graph.add_initializer_value(tensor_to_initializer("w", &w)?);
+        let w_f32 = ops::cast(
+            &mut graph,
+            w_v,
+            candle_onnx_export::TensorElementType::Float32,
+            "w_f32",
+        )?;
+        let y = ops::mul(&mut graph, x_in, w_f32, "y")?;
+        graph.add_output(y);
+        check(&case, &graph, &[("x", &x)], &expected, Tol::EXACT)?;
+    }
+    Ok(())
 }

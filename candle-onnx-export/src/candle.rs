@@ -35,8 +35,29 @@ pub fn tensor_to_initializer(name: impl Into<String>, tensor: &Tensor) -> Result
             let values = flat.to_vec1::<u32>()?;
             TensorData::from_u32(name, &dims, &values)
         }
+        DType::F16 => {
+            let raw = flat
+                .to_vec1::<half::f16>()?
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            TensorData::from_raw(name, TensorElementType::Float16, dims, raw)
+        }
+        DType::BF16 => {
+            let raw = flat
+                .to_vec1::<half::bf16>()?
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            TensorData::from_raw(name, TensorElementType::BFloat16, dims, raw)
+        }
+        DType::U8 => {
+            let values = flat.to_vec1::<u8>()?;
+            TensorData::from_u8(name, &dims, &values)
+        }
         other => Err(Error::UnsupportedTensor(format!(
-            "Candle dtype {other:?} is not supported yet; convert to F32/F64/I64/U32 before export"
+            "Candle dtype {other:?} is not supported yet; convert to F32/F64/F16/BF16/I64/U32/U8 \
+             before export"
         ))),
     }
 }

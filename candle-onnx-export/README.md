@@ -25,16 +25,17 @@ the relevant weights, shapes, and control-flow decisions.
 - Op helpers that also track output shape metadata (rank plus static or
   symbolic dims), so exported graph outputs are annotated the way
   `onnx.checker` requires. See [Op coverage](#op-coverage).
-- Candle tensor-to-initializer conversion behind the default `candle` feature
-  (see [Candle versions](#candle-versions)).
+- Candle tensor-to-initializer conversion (f32, f64, f16, bf16, i64, u32, u8)
+  behind the default `candle` feature (see [Candle versions](#candle-versions)).
 - A `ToOnnx` trait for adding export implementations beside model/layer code.
 
 ## Op coverage
 
-Every helper below is covered by the numerical parity suite
-(`tests/parity`): the candle reference and the exported graph run in ONNX
-Runtime must agree, and every exported model must pass `onnx.checker`
-(`full_check=True`).
+Every helper below except `dropout_eval_identity` (which emits no node) is
+exercised by the numerical parity suite (`tests/parity`), directly or through
+its `*_axes`/`*_to`/`*_i64` convenience wrapper. The candle reference and the
+exported graph run in ONNX Runtime must agree, and every exported model must
+pass `onnx.checker` (`full_check=True`).
 
 | Helper(s) | ONNX op(s) | Candle equivalent |
 |---|---|---|
@@ -44,9 +45,12 @@ Runtime must agree, and every exported model must pass `onnx.checker`
 | `add`, `sub`, `mul`, `div`, `pow` | `Add`, `Sub`, `Mul`, `Div`, `Pow` | `broadcast_*` ops |
 | `relu`, `sigmoid`, `tanh`, `sqrt`, `exp`, `log`, `neg`, `erf` | same | same |
 | `gelu` / `gelu_erf` | decomposed `0.5·x·(1 + erf(x/√2))` | `Tensor::gelu_erf` |
+| `gelu_tanh` | decomposed tanh approximation | `Tensor::gelu` |
+| `silu` | `x · Sigmoid(x)` | `Tensor::silu` |
 | `prelu` | `PRelu` | `candle_nn::PReLU` |
 | `softmax` | `Softmax` (opset >= 13 per-axis semantics) | `candle_nn::ops::softmax*` |
 | `layer_normalization` | `LayerNormalization` | `candle_nn::LayerNorm` |
+| `rms_normalization` | decomposed (opset 18 primitives) | `candle_nn::RmsNorm` |
 | `attention` + `AttentionOptions` | `Attention` (opset 24): MHA, GQA, causal, additive mask | scaled dot-product attention |
 | `conv1d`, `conv1d_with_options` | `Conv` (1D: padding, stride, dilation, groups) | `candle_nn::Conv1d` |
 | `lstm` + `lstm_params_from_ifgo` | `LSTM` (forward) | `candle_nn::LSTM` |
@@ -65,8 +69,7 @@ Anything else can be emitted with `OnnxGraph::add_node(Node::new(...))`.
 Not covered by helpers yet, roughly in order of how often transformer and CNN
 exports need them:
 
-- Transformers: `RMSNormalization` (opset 23), SiLU/SwiGLU helpers,
-  tanh-approximate GELU, rotary embeddings (`RotaryEmbedding`, opset 23, or a
+- Transformers: a SwiGLU helper (compose `silu` + `mul` today), rotary embeddings (`RotaryEmbedding`, opset 23, or a
   decomposed form), mask construction (`Where`, `Equal`, `Expand`, `Range`,
   `ConstantOfShape`, `Trilu`), `Max`/`Min`/`Clip`, `ReduceMax`, `Split`,
   `LogSoftmax`, and KV-cache input/output conventions.
@@ -82,8 +85,6 @@ exports need them:
 - Control flow (`If`, `Loop`, `Scan`) and subgraphs.
 - Quantized export (`QuantizeLinear`/`DequantizeLinear`, QDQ, `QLinear*`).
 - Training graphs.
-- f16/bf16 conversion in `tensor_to_initializer`. Pre-packed low-precision
-  bytes can still be written with `TensorData::from_raw`.
 
 ## Scope
 
