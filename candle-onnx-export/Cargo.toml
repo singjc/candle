@@ -43,7 +43,7 @@ tempfile = "3.10"
 
 [[test]]
 name = "ort_parity"
-path = "tests/ort_parity.rs"
+path = "tests/ort_parity/main.rs"
 required-features = ["ort-parity"]
 
 [[example]]
