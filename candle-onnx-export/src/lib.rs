@@ -61,6 +61,7 @@ mod graph;
 pub mod ops;
 #[doc(hidden)]
 pub mod proto;
+mod shape_infer;
 mod tensor;
 mod traits;
 

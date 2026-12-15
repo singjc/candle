@@ -48,6 +48,10 @@ impl Shape {
     }
 
     /// Creates an unknown-rank shape.
+    ///
+    /// An empty dimension list is always treated as *unknown rank*: graph inputs/outputs with
+    /// this shape are written without a shape annotation. Scalars therefore cannot be declared
+    /// with a rank-0 shape through this type; leave them unannotated.
     pub fn unknown() -> Self {
         Self { dims: Vec::new() }
     }
@@ -492,7 +496,10 @@ fn value_to_proto(value: &Value) -> ValueInfoProto {
         r#type: Some(TypeProto {
             value: Some(type_proto::Value::TensorType(type_proto::Tensor {
                 elem_type: value.elem_type.as_i32(),
-                shape: Some(TensorShapeProto {
+                // An empty `Shape` means "unknown rank" (see `Shape::unknown`). Omitting the shape
+                // field is the only valid ONNX encoding for that; an empty `dim` list would
+                // declare a rank-0 scalar and fail shape inference downstream.
+                shape: (!value.shape.dims.is_empty()).then(|| TensorShapeProto {
                     dim: value.shape.dims.iter().map(dim_to_proto).collect(),
                 }),
             })),

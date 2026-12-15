@@ -251,3 +251,69 @@ fn export_context_creates_scoped_initializer_values() -> candle_onnx_export::Res
 
     Ok(())
 }
+
+#[test]
+fn unknown_rank_outputs_are_not_declared_as_scalars() -> candle_onnx_export::Result<()> {
+    let mut graph = OnnxGraph::new("unknown_rank");
+    let input = graph.add_input("x", TensorElementType::Float32, Shape::unknown());
+    let output = ops::relu(&mut graph, input, "y")?;
+    graph.add_output(output);
+
+    let model = graph.to_model_proto(&ExportOptions::default());
+    let graph = model.graph.expect("graph");
+    for value in graph.input.iter().chain(&graph.output) {
+        let Some(candle_onnx_export::onnx_proto::type_proto::Value::TensorType(tensor)) =
+            value.r#type.as_ref().and_then(|t| t.value.as_ref())
+        else {
+            panic!("tensor type expected");
+        };
+        // An empty dim list would mean rank 0; unknown rank must omit the shape entirely.
+        assert!(tensor.shape.is_none(), "{} declared a shape", value.name);
+    }
+    Ok(())
+}
+
+#[test]
+fn op_helpers_track_output_shapes() -> candle_onnx_export::Result<()> {
+    let mut graph = OnnxGraph::new("shapes");
+    let x = graph.add_input(
+        "x",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("seq"), Dim::from(8usize)]),
+    );
+    graph.add_initializer(TensorData::from_f32("w", &[4, 8], &[0.0; 32])?);
+
+    let y = ops::linear(&mut graph, x.clone(), "w", None, "y")?;
+    assert_eq!(
+        y.shape.dims,
+        [Dim::from("batch"), Dim::from("seq"), Dim::from(4usize)]
+    );
+
+    let t = ops::transpose(&mut graph, y, &[0, 2, 1], "t")?;
+    assert_eq!(
+        t.shape.dims,
+        [Dim::from("batch"), Dim::from(4usize), Dim::from("seq")]
+    );
+
+    let r = ops::reduce_mean_axes(&mut graph, t, &[-1], false, "r")?;
+    assert_eq!(r.shape.dims, [Dim::from("batch"), Dim::from(4usize)]);
+
+    let u = ops::unsqueeze_axes(&mut graph, r, &[1], "u")?;
+    assert_eq!(
+        u.shape.dims,
+        [Dim::from("batch"), Dim::from(1usize), Dim::from(4usize)]
+    );
+
+    let s = ops::slice_i64(&mut graph, x, &[2], &[-2], Some(&[2]), None, "s")?;
+    assert_eq!(
+        s.shape.dims,
+        [Dim::from("batch"), Dim::from("seq"), Dim::from(4usize)]
+    );
+
+    let b = ops::add(&mut graph, u, s, "b")?;
+    assert_eq!(
+        b.shape.dims,
+        [Dim::from("batch"), Dim::from("seq"), Dim::from(4usize)]
+    );
+    Ok(())
+}

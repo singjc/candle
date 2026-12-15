@@ -1,11 +1,13 @@
 //! Convenience builders for common ONNX operations.
 //!
-//! These helpers intentionally stay close to ONNX's operator surface. They do not try to infer a
-//! complete symbolic shape system; instead they preserve obvious metadata and use unknown shapes
-//! when ONNX Runtime can infer the precise result.
+//! These helpers intentionally stay close to ONNX's operator surface. Each helper also records
+//! best-effort output shape metadata (rank plus any statically known or symbolic dims), following
+//! the ONNX operator specs. That metadata is what gets written for graph outputs, which ONNX
+//! requires to be annotated; dims that cannot be determined statically are left unknown.
 
 use crate::{
-    Attribute, Dim, Error, Node, OnnxGraph, Result, Shape, TensorData, TensorElementType, Value,
+    shape_infer, Attribute, Dim, Error, Node, OnnxGraph, Result, Shape, TensorData,
+    TensorElementType, Value,
 };
 
 /// A named ONNX input consumed by a node.
@@ -85,7 +87,17 @@ impl From<&str> for Operand {
     }
 }
 
-/// Adds a `Gemm` node implementing Candle's `Linear` convention: `y = x @ weight.T + bias`.
+/// Adds Candle's `Linear` layer: `y = x @ weight.T + bias`.
+///
+/// `weight` (`[out_features, in_features]`) and `bias` (`[out_features]`) must be initializers.
+///
+/// - If `input` is known to be rank 2, or its rank is unknown, this emits a single
+///   `Gemm(transB=1)` node, which is the fastest form on most runtimes but only accepts 2D inputs.
+/// - If `input` is known to have rank 3 or more (e.g. `[batch, seq, hidden]`), it emits
+///   `MatMul(x, Transpose(weight))` followed by `Add(bias)`, which broadcasts over the leading
+///   dimensions like Candle's `Linear::forward`.
+///
+/// Use [`linear_matmul`] to force the `MatMul` form when the input rank is unknown.
 pub fn linear(
     graph: &mut OnnxGraph,
     input: Value,
@@ -93,30 +105,93 @@ pub fn linear(
     bias: Option<&str>,
     output_name: &str,
 ) -> Result<Value> {
-    if !graph.has_initializer(weight) {
-        return Err(Error::MissingTensor(weight.to_string()));
+    if input.shape.dims.len() >= 3 {
+        return linear_matmul(graph, input, weight, bias, output_name);
     }
-    if let Some(bias) = bias {
-        if !graph.has_initializer(bias) {
-            return Err(Error::MissingTensor(bias.to_string()));
-        }
-    }
+    let out_features = check_linear_params(graph, weight, bias)?;
 
     let mut inputs = vec![input.name.clone(), weight.to_string()];
     if let Some(bias) = bias {
         inputs.push(bias.to_string());
     }
 
+    // Historical behaviour: unknown-rank inputs are labelled with a `batch` leading dimension.
+    let leading = match input.shape.dims.as_slice() {
+        [first, _] => first.clone(),
+        _ => Dim::Symbol("batch".into()),
+    };
     let output = Value::new(
         output_name,
         input.elem_type,
-        Shape::from_dims([Dim::Symbol("batch".into()), Dim::Unknown]),
+        Shape::from_dims([leading, out_features]),
     );
     let node_name = graph.unique_name("gemm");
     let node = Node::new(node_name, "Gemm", inputs, vec![output.name.clone()])
         .with_attr(Attribute::int("transB", 1));
     graph.add_node(node);
     Ok(output)
+}
+
+/// Adds Candle's `Linear` layer as `MatMul(x, Transpose(weight)) [+ Add(bias)]`.
+///
+/// Works for any input rank >= 1. See [`linear`], which picks this form automatically for inputs
+/// known to have rank 3 or more.
+pub fn linear_matmul(
+    graph: &mut OnnxGraph,
+    input: Value,
+    weight: &str,
+    bias: Option<&str>,
+    output_name: &str,
+) -> Result<Value> {
+    let out_features = check_linear_params(graph, weight, bias)?;
+
+    let weight_t_name = graph.unique_name(&format!("{weight}_t"));
+    let weight_t = transpose(
+        graph,
+        Value::new(weight, input.elem_type, Shape::unknown()),
+        &[1, 0],
+        &weight_t_name,
+    )?;
+
+    let mut out_shape = input.shape.clone();
+    if let Some(last) = out_shape.dims.last_mut() {
+        *last = out_features;
+    }
+
+    let mut output = match bias {
+        None => matmul(graph, input, weight_t, output_name)?,
+        Some(bias) => {
+            let mm_name = graph.unique_name(&format!("{output_name}_matmul"));
+            let mm = matmul(graph, input, weight_t, &mm_name)?;
+            add(graph, mm, bias, output_name)?
+        }
+    };
+    output.shape = out_shape;
+    Ok(output)
+}
+
+fn check_linear_params(graph: &OnnxGraph, weight: &str, bias: Option<&str>) -> Result<Dim> {
+    let weight_dims =
+        initializer_dims(graph, weight).ok_or_else(|| Error::MissingTensor(weight.to_string()))?;
+    if weight_dims.len() != 2 {
+        return Err(Error::InvalidGraph(format!(
+            "linear weight {weight} must be rank 2 [out_features, in_features], got {weight_dims:?}"
+        )));
+    }
+    if let Some(bias) = bias {
+        if !graph.has_initializer(bias) {
+            return Err(Error::MissingTensor(bias.to_string()));
+        }
+    }
+    Ok(Dim::Fixed(weight_dims[0]))
+}
+
+fn initializer_dims(graph: &OnnxGraph, name: &str) -> Option<Vec<i64>> {
+    graph
+        .initializers()
+        .iter()
+        .find(|initializer| initializer.tensor.name == name)
+        .map(|initializer| initializer.tensor.dims.clone())
 }
 
 /// Adds a `MatMul` node.
@@ -126,7 +201,15 @@ where
 {
     let lhs_operand = Operand::from(lhs);
     let rhs_operand = rhs.into();
-    let output = value_like(output_name, &[&lhs_operand, &rhs_operand]);
+    let elem_type = lhs_operand.elem_type.unwrap_or(TensorElementType::Float32);
+    let shape = match (
+        operand_shape(graph, &lhs_operand),
+        operand_shape(graph, &rhs_operand),
+    ) {
+        (Some(l), Some(r)) => shape_infer::matmul(&l, &r),
+        _ => Shape::unknown(),
+    };
+    let output = Value::new(output_name, elem_type, shape);
     add_plain_node(
         graph,
         "MatMul",
@@ -339,12 +422,13 @@ pub fn attention(
     graph.require_opset_version(24);
 
     let elem_type = q.elem_type;
+    let out_shape = shape_infer::attention(&q.shape, &v.shape, q_num_heads, kv_num_heads);
     let mut inputs = vec![q.name, k.name, v.name];
     if let Some(mask) = attn_mask {
         inputs.push(mask.name);
     }
 
-    let output = Value::new(output_name, elem_type, Shape::unknown());
+    let output = Value::new(output_name, elem_type, out_shape);
     let mut node = Node::new(
         graph.unique_name("attention"),
         "Attention",
@@ -464,7 +548,15 @@ where
     S: Into<Operand>,
 {
     let shape = shape.into();
-    let output = Value::new(output_name, input.elem_type, Shape::unknown());
+    let out_shape = match initializer_i64(graph, &shape.name) {
+        Some(target) => shape_infer::reshape(&input.shape, &target),
+        None => match shape.shape.as_ref().map(|s| s.dims.as_slice()) {
+            // A 1D shape operand of static length `n` gives an output of rank `n`.
+            Some([Dim::Fixed(n)]) => Shape::from_dims(vec![Dim::Unknown; *n as usize]),
+            _ => Shape::unknown(),
+        },
+    };
+    let output = Value::new(output_name, input.elem_type, out_shape);
     add_plain_node(
         graph,
         "Reshape",
@@ -484,14 +576,16 @@ pub fn reshape_to(
 ) -> Result<Value> {
     let shape_name = graph.unique_name("reshape_shape");
     graph.add_initializer(TensorData::vec_i64(shape_name.clone(), dims)?);
-    let mut output = reshape(graph, input, shape_name, output_name)?;
-    output.shape = Shape::from_dims(dims.iter().copied().map(Dim::Fixed).collect::<Vec<_>>());
-    Ok(output)
+    reshape(graph, input, shape_name, output_name)
 }
 
 /// Adds a `Flatten` node.
 pub fn flatten(graph: &mut OnnxGraph, input: Value, axis: i64, output_name: &str) -> Result<Value> {
-    let output = Value::new(output_name, input.elem_type, Shape::unknown());
+    let output = Value::new(
+        output_name,
+        input.elem_type,
+        shape_infer::flatten(&input.shape, axis),
+    );
     let node_name = graph.unique_name("flatten");
     let node = Node::new(
         node_name,
@@ -521,18 +615,42 @@ where
     T: Into<Operand>,
 {
     let elem_type = data.elem_type;
-    let mut inputs = vec![Operand::from(data), starts.into(), ends.into()];
+    let data_shape = data.shape.clone();
+    let (starts, ends) = (starts.into(), ends.into());
+    let axes = axes.map(Into::into);
+    let steps = steps.map(Into::into);
+    let lookup = |operand: &Option<Operand>| match operand {
+        None => Some(None),
+        Some(operand) => initializer_i64(graph, &operand.name).map(Some),
+    };
+    let out_shape = match (
+        initializer_i64(graph, &starts.name),
+        initializer_i64(graph, &ends.name),
+        lookup(&axes),
+        lookup(&steps),
+    ) {
+        (Some(s), Some(e), Some(a), Some(t)) => {
+            shape_infer::slice(&data_shape, &s, &e, a.as_deref(), t.as_deref())
+        }
+        // Dynamic parameters: rank is preserved, sizes are not known.
+        _ => match shape_infer::known(&data_shape) {
+            Some(dims) => Shape::from_dims(vec![Dim::Unknown; dims.len()]),
+            None => Shape::unknown(),
+        },
+    };
+
+    let mut inputs = vec![Operand::from(data), starts, ends];
     if let Some(axes) = axes {
-        inputs.push(axes.into());
+        inputs.push(axes);
     }
     if let Some(steps) = steps {
         if inputs.len() == 3 {
             inputs.push(Operand::named(""));
         }
-        inputs.push(steps.into());
+        inputs.push(steps);
     }
 
-    let output = Value::new(output_name, elem_type, Shape::unknown());
+    let output = Value::new(output_name, elem_type, out_shape);
     add_plain_node(graph, "Slice", &inputs, &output, Vec::new());
     Ok(output)
 }
@@ -588,7 +706,12 @@ pub fn concat(
     let first = inputs
         .first()
         .ok_or_else(|| Error::InvalidGraph("Concat requires at least one input".to_string()))?;
-    let output = Value::new(output_name, first.elem_type, Shape::unknown());
+    let shapes = inputs.iter().map(|value| &value.shape).collect::<Vec<_>>();
+    let output = Value::new(
+        output_name,
+        first.elem_type,
+        shape_infer::concat(&shapes, axis),
+    );
     let node_name = graph.unique_name("concat");
     let node_inputs = inputs
         .iter()
@@ -607,7 +730,11 @@ pub fn transpose(
     perm: &[i64],
     output_name: &str,
 ) -> Result<Value> {
-    let output = Value::new(output_name, input.elem_type, Shape::unknown());
+    let output = Value::new(
+        output_name,
+        input.elem_type,
+        shape_infer::transpose(&input.shape, perm),
+    );
     let node_name = graph.unique_name("transpose");
     let node = Node::new(
         node_name,
@@ -626,7 +753,11 @@ where
     A: Into<Operand>,
 {
     let axes = axes.into();
-    let output = Value::new(output_name, input.elem_type, Shape::unknown());
+    let out_shape = match initializer_i64(graph, &axes.name) {
+        Some(axes) => shape_infer::squeeze(&input.shape, Some(&axes)),
+        None => Shape::unknown(),
+    };
+    let output = Value::new(output_name, input.elem_type, out_shape);
     add_plain_node(
         graph,
         "Squeeze",
@@ -660,7 +791,11 @@ where
     A: Into<Operand>,
 {
     let axes = axes.into();
-    let output = Value::new(output_name, input.elem_type, Shape::unknown());
+    let out_shape = match initializer_i64(graph, &axes.name) {
+        Some(axes) => shape_infer::unsqueeze(&input.shape, &axes),
+        None => Shape::unknown(),
+    };
+    let output = Value::new(output_name, input.elem_type, out_shape);
     add_plain_node(
         graph,
         "Unsqueeze",
@@ -697,8 +832,16 @@ where
 {
     let data = data.into();
     let indices = indices.into();
-    let elem_type = data.elem_type.unwrap_or(TensorElementType::Float32);
-    let output = Value::new(output_name, elem_type, Shape::unknown());
+    let elem_type = data
+        .elem_type
+        .or_else(|| initializer_elem_type(graph, &data.name))
+        .unwrap_or(TensorElementType::Float32);
+    let out_shape = shape_infer::gather(
+        operand_shape(graph, &data).as_deref(),
+        operand_shape(graph, &indices).as_deref(),
+        axis,
+    );
+    let output = Value::new(output_name, elem_type, out_shape);
     let node_name = graph.unique_name("gather");
     let node = Node::new(
         node_name,
@@ -803,7 +946,45 @@ where
     Ok(output)
 }
 
-/// Adds a `Conv` node for 1D convolutions.
+/// Attributes for [`conv1d_with_options`], mirroring Candle's `Conv1dConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conv1dOptions {
+    /// Padding at the beginning and end of the spatial axis (ONNX `pads`).
+    pub pads: [i64; 2],
+    /// Stride (ONNX `strides`).
+    pub stride: i64,
+    /// Dilation (ONNX `dilations`).
+    pub dilation: i64,
+    /// Number of groups (ONNX `group`).
+    pub groups: i64,
+}
+
+impl Default for Conv1dOptions {
+    fn default() -> Self {
+        Self {
+            pads: [0, 0],
+            stride: 1,
+            dilation: 1,
+            groups: 1,
+        }
+    }
+}
+
+impl Conv1dOptions {
+    /// Options equivalent to Candle's `Conv1dConfig { padding, stride, dilation, groups }`,
+    /// which pads both sides symmetrically.
+    pub fn from_candle(padding: usize, stride: usize, dilation: usize, groups: usize) -> Self {
+        Self {
+            pads: [padding as i64, padding as i64],
+            stride: stride as i64,
+            dilation: dilation as i64,
+            groups: groups as i64,
+        }
+    }
+}
+
+/// Adds a `Conv` node for 1D convolutions (input `[batch, channels, length]`, weight
+/// `[out_channels, in_channels / groups, kernel]`, Candle's `Conv1d` layout).
 pub fn conv1d(
     graph: &mut OnnxGraph,
     input: Value,
@@ -811,6 +992,23 @@ pub fn conv1d(
     bias: Option<&str>,
     pads: [i64; 2],
     strides: [i64; 1],
+    output_name: &str,
+) -> Result<Value> {
+    let options = Conv1dOptions {
+        pads,
+        stride: strides[0],
+        ..Conv1dOptions::default()
+    };
+    conv1d_with_options(graph, input, weight, bias, options, output_name)
+}
+
+/// Adds a `Conv` node for 1D convolutions with dilation and groups support.
+pub fn conv1d_with_options(
+    graph: &mut OnnxGraph,
+    input: Value,
+    weight: &str,
+    bias: Option<&str>,
+    options: Conv1dOptions,
     output_name: &str,
 ) -> Result<Value> {
     if !graph.has_initializer(weight) {
@@ -821,23 +1019,116 @@ pub fn conv1d(
             return Err(Error::MissingTensor(bias.to_string()));
         }
     }
+    let out_shape = shape_infer::conv1d(
+        &input.shape,
+        &initializer_dims(graph, weight).unwrap_or_default(),
+        options.pads,
+        options.stride,
+        options.dilation,
+    );
     let mut inputs = vec![input.name.clone(), weight.to_string()];
     if let Some(bias) = bias {
         inputs.push(bias.to_string());
     }
-    let output = Value::new(output_name, input.elem_type, Shape::unknown());
+    let output = Value::new(output_name, input.elem_type, out_shape);
     let node_name = graph.unique_name("conv");
-    let node = Node::new(node_name, "Conv", inputs, vec![output.name.clone()])
-        .with_attr(Attribute::ints("pads", pads.to_vec()))
-        .with_attr(Attribute::ints("strides", strides.to_vec()));
+    let mut node = Node::new(node_name, "Conv", inputs, vec![output.name.clone()])
+        .with_attr(Attribute::ints("pads", options.pads.to_vec()))
+        .with_attr(Attribute::ints("strides", vec![options.stride]));
+    if options.dilation != 1 {
+        node = node.with_attr(Attribute::ints("dilations", vec![options.dilation]));
+    }
+    if options.groups != 1 {
+        node = node.with_attr(Attribute::int("group", options.groups));
+    }
     graph.add_node(node);
     Ok(output)
 }
 
+/// ONNX `LSTM` parameters converted from Candle/PyTorch layout. See [`lstm_params_from_ifgo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LstmParams {
+    /// `W`: `[1, 4 * hidden, input]`, gate order `i, o, f, c`.
+    pub w: TensorData,
+    /// `R`: `[1, 4 * hidden, hidden]`, gate order `i, o, f, c`.
+    pub r: TensorData,
+    /// `B`: `[1, 8 * hidden]` (`Wb` then `Rb`), present if any bias was given.
+    pub b: Option<TensorData>,
+}
+
+/// Converts single-direction Candle/PyTorch LSTM weights to ONNX `LSTM` inputs.
+///
+/// Candle's `candle_nn::LSTM` (like PyTorch) stores `weight_ih [4H, I]`, `weight_hh [4H, H]`,
+/// `bias_ih [4H]`, `bias_hh [4H]` with gates ordered `i, f, g, o`. ONNX `LSTM` expects an
+/// extra leading `num_directions` axis and gates ordered `i, o, f, c`. Tensors are named
+/// `{prefix}.W`, `{prefix}.R` and `{prefix}.B`; add them with [`OnnxGraph::add_initializer`] and
+/// pass the names to [`lstm`]. A missing bias half is filled with zeros.
+pub fn lstm_params_from_ifgo(
+    prefix: &str,
+    input_size: usize,
+    hidden_size: usize,
+    weight_ih: &[f32],
+    weight_hh: &[f32],
+    bias_ih: Option<&[f32]>,
+    bias_hh: Option<&[f32]>,
+) -> Result<LstmParams> {
+    let (i, h) = (input_size, hidden_size);
+    let check = |name: &str, got: usize, want: usize| {
+        if got == want {
+            Ok(())
+        } else {
+            Err(Error::InvalidGraph(format!(
+                "LSTM {name} has {got} elements, expected {want}"
+            )))
+        }
+    };
+    check("weight_ih", weight_ih.len(), 4 * h * i)?;
+    check("weight_hh", weight_hh.len(), 4 * h * h)?;
+    if let Some(b) = bias_ih {
+        check("bias_ih", b.len(), 4 * h)?;
+    }
+    if let Some(b) = bias_hh {
+        check("bias_hh", b.len(), 4 * h)?;
+    }
+
+    // Gate blocks in ONNX order (i, o, f, c) taken from PyTorch order (i, f, g, o).
+    fn reorder(values: &[f32], block: usize) -> Vec<f32> {
+        [0usize, 3, 1, 2]
+            .iter()
+            .flat_map(|&g| values[g * block..(g + 1) * block].iter().copied())
+            .collect()
+    }
+
+    let w = TensorData::from_f32(
+        format!("{prefix}.W"),
+        &[1, 4 * h as i64, i as i64],
+        &reorder(weight_ih, h * i),
+    )?;
+    let r = TensorData::from_f32(
+        format!("{prefix}.R"),
+        &[1, 4 * h as i64, h as i64],
+        &reorder(weight_hh, h * h),
+    )?;
+    let b = if bias_ih.is_some() || bias_hh.is_some() {
+        let zeros = vec![0f32; 4 * h];
+        let mut values = reorder(bias_ih.unwrap_or(&zeros), h);
+        values.extend(reorder(bias_hh.unwrap_or(&zeros), h));
+        Some(TensorData::from_f32(
+            format!("{prefix}.B"),
+            &[1, 8 * h as i64],
+            &values,
+        )?)
+    } else {
+        None
+    };
+    Ok(LstmParams { w, r, b })
+}
+
 /// Adds an `LSTM` node.
 ///
-/// This low-level helper assumes the caller has already provided ONNX-layout LSTM weights. Candle
-/// or PyTorch LSTM checkpoint layouts often need reordering before they can be used here.
+/// This low-level helper expects ONNX-layout LSTM weights (gate order `i, o, f, c`). Use
+/// [`lstm_params_from_ifgo`] to convert Candle/PyTorch `LSTM` weights. The returned value is the
+/// ONNX `Y` output with shape `[seq, num_directions, batch, hidden]` (layout 0).
 #[allow(clippy::too_many_arguments)]
 pub fn lstm(
     graph: &mut OnnxGraph,
@@ -868,6 +1159,13 @@ pub fn lstm(
         }
     }
 
+    let num_directions = if direction == Some("bidirectional") {
+        2
+    } else {
+        1
+    };
+    let out_shape = shape_infer::lstm_y(&input.shape, num_directions, hidden_size);
+    let elem_type = input.elem_type;
     let mut inputs = vec![
         input.name,
         weight.to_string(),
@@ -881,7 +1179,7 @@ pub fn lstm(
         inputs.pop();
     }
 
-    let output = Value::new(output_name, TensorElementType::Float32, Shape::unknown());
+    let output = Value::new(output_name, elem_type, out_shape);
     let mut node = Node::new(
         graph.unique_name("lstm"),
         "LSTM",
@@ -928,7 +1226,15 @@ where
 {
     let lhs = lhs.into();
     let rhs = rhs.into();
-    let output = value_like(output_name, &[&lhs, &rhs]);
+    let elem_type = lhs
+        .elem_type
+        .or(rhs.elem_type)
+        .unwrap_or(TensorElementType::Float32);
+    let shape = match (operand_shape(graph, &lhs), operand_shape(graph, &rhs)) {
+        (Some(l), Some(r)) => shape_infer::broadcast(&l, &r),
+        _ => Shape::unknown(),
+    };
+    let output = Value::new(output_name, elem_type, shape);
     add_plain_node(graph, op_type, &[lhs, rhs], &output, Vec::new());
     Ok(output)
 }
@@ -942,11 +1248,18 @@ fn reduce_like(
     output_name: &str,
 ) -> Result<Value> {
     let elem_type = input.elem_type;
+    let out_shape = match &axes {
+        None => shape_infer::reduce(&input.shape, None, keepdims),
+        Some(axes) => match initializer_i64(graph, &axes.name) {
+            Some(axes) => shape_infer::reduce(&input.shape, Some(&axes), keepdims),
+            None => Shape::unknown(),
+        },
+    };
     let mut inputs = vec![Operand::from(input)];
     if let Some(axes) = axes {
         inputs.push(axes);
     }
-    let output = Value::new(output_name, elem_type, Shape::unknown());
+    let output = Value::new(output_name, elem_type, out_shape);
     add_plain_node(
         graph,
         op_type,
@@ -990,6 +1303,46 @@ fn value_like(output_name: &str, operands: &[&Operand]) -> Value {
         .find_map(|operand| operand.shape.clone())
         .unwrap_or_else(Shape::unknown);
     Value::new(output_name, elem_type, shape)
+}
+
+/// Best-known dims of an operand: initializer dims (exact, may be rank 0) take priority, then
+/// non-empty value metadata. `None` means the rank is unknown.
+fn operand_shape(graph: &OnnxGraph, operand: &Operand) -> Option<Vec<Dim>> {
+    if let Some(dims) = initializer_dims(graph, &operand.name) {
+        return Some(dims.into_iter().map(Dim::Fixed).collect());
+    }
+    operand
+        .shape
+        .as_ref()
+        .filter(|shape| !shape.dims.is_empty())
+        .map(|shape| shape.dims.clone())
+}
+
+fn initializer_elem_type(graph: &OnnxGraph, name: &str) -> Option<TensorElementType> {
+    graph
+        .initializers()
+        .iter()
+        .find(|initializer| initializer.tensor.name == name)
+        .map(|initializer| initializer.tensor.elem_type)
+}
+
+/// Values of an `INT64` initializer (for static axes/shape/slice operands).
+fn initializer_i64(graph: &OnnxGraph, name: &str) -> Option<Vec<i64>> {
+    graph
+        .initializers()
+        .iter()
+        .find(|initializer| initializer.tensor.name == name)
+        .filter(|initializer| initializer.tensor.elem_type == TensorElementType::Int64)
+        .map(|initializer| {
+            initializer
+                .tensor
+                .raw_data
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|bytes| i64::from_le_bytes(*bytes))
+                .collect()
+        })
 }
 
 fn scalar_f32_initializer(graph: &mut OnnxGraph, prefix: &str, value: f32) -> Result<String> {
