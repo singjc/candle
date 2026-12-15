@@ -38,8 +38,9 @@
 //! )?;
 //! graph.add_output(output);
 //!
+//! # let path = std::env::temp_dir().join("candle_onnx_export_doctest_tiny.onnx");
 //! graph.save(
-//!     "tiny.onnx",
+//!     &path,
 //!     ExportOptions {
 //!         weight_format: WeightFormat::Embedded,
 //!         ..ExportOptions::default()

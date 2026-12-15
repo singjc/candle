@@ -17,8 +17,28 @@ thiserror = "2.0"
 candle-core = { path = "../candle-core", package = "candle-core", version = "0.11.0" }
 candle-nn = { path = "../candle-nn", version = "0.11.0" }
 
+# Only used by the `ort-parity` integration tests. Kept as an optional normal dependency because
+# Cargo does not support optional dev-dependencies; it is never enabled by default.
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = [
+    "std",
+    "download-binaries",
+    "copy-dylibs",
+    "tls-rustls",
+    "api-24",
+] }
+
+[features]
+default = []
+# Run numerical parity tests against ONNX Runtime (downloads prebuilt ORT binaries at build time).
+ort-parity = ["dep:ort"]
+
 [dev-dependencies]
 tempfile = "3.10"
+
+[[test]]
+name = "ort_parity"
+path = "tests/ort_parity.rs"
+required-features = ["ort-parity"]
 
 [[example]]
 name = "simple_mlp"
