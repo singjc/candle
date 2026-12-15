@@ -255,10 +255,58 @@ pub fn softmax(graph: &mut OnnxGraph, input: Value, axis: i64, output_name: &str
     Ok(output)
 }
 
-/// Adds a standard-domain ONNX `Attention` node.
+/// Attributes for [`attention`].
 ///
-/// This helper uses the `ai.onnx::Attention` operator introduced in opset 24. Inputs may use
-/// the 3D layout `[batch, seq, hidden]`, in which case `hidden = num_heads * head_dim`.
+/// Mirrors the attributes of the opset-24 `ai.onnx::Attention` operator that this crate emits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AttentionOptions {
+    /// Number of query heads (`q_num_heads`). Required for 3D inputs.
+    pub q_num_heads: i64,
+    /// Number of key/value heads (`kv_num_heads`). Smaller than `q_num_heads` for GQA/MQA.
+    pub kv_num_heads: i64,
+    /// Softmax scale. `None` uses the ONNX default `1 / sqrt(head_dim)`.
+    pub scale: Option<f32>,
+    /// Apply a causal (upper-triangular) mask in addition to any explicit mask.
+    pub is_causal: bool,
+}
+
+impl AttentionOptions {
+    /// Multi-head attention with `num_heads` query and key/value heads.
+    pub fn new(num_heads: i64) -> Self {
+        Self {
+            q_num_heads: num_heads,
+            kv_num_heads: num_heads,
+            scale: None,
+            is_causal: false,
+        }
+    }
+
+    /// Sets the number of key/value heads (grouped-query attention).
+    pub fn with_kv_num_heads(mut self, kv_num_heads: i64) -> Self {
+        self.kv_num_heads = kv_num_heads;
+        self
+    }
+
+    /// Sets an explicit softmax scale.
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = Some(scale);
+        self
+    }
+
+    /// Enables causal masking.
+    pub fn causal(mut self) -> Self {
+        self.is_causal = true;
+        self
+    }
+}
+
+/// Adds a standard-domain ONNX `Attention` node (opset 24).
+///
+/// Calling this raises the graph's required opset to 24 (see
+/// [`OnnxGraph::required_opset_version`]); ONNX Runtime supports it from 1.23.
+///
+/// Inputs may use the 3D layout `[batch, seq, hidden]`, in which case
+/// `hidden = num_heads * head_dim`, or the 4D layout `[batch, num_heads, seq, head_dim]`.
 /// `attn_mask`, when present, is passed directly as the fourth input and must follow ONNX
 /// Attention mask semantics: either a boolean keep-mask, or a floating additive bias that is
 /// broadcastable to `[batch, q_num_heads, q_sequence_length, kv_sequence_length]`.
@@ -268,19 +316,23 @@ pub fn attention(
     k: Value,
     v: Value,
     attn_mask: Option<Value>,
-    q_num_heads: i64,
-    kv_num_heads: i64,
-    scale: Option<f32>,
+    options: AttentionOptions,
     output_name: &str,
 ) -> Result<Value> {
+    let AttentionOptions {
+        q_num_heads,
+        kv_num_heads,
+        scale,
+        is_causal,
+    } = options;
     if q_num_heads <= 0 {
         return Err(Error::InvalidGraph(format!(
             "Attention q_num_heads must be positive, got {q_num_heads}"
         )));
     }
-    if kv_num_heads <= 0 {
+    if kv_num_heads <= 0 || q_num_heads % kv_num_heads != 0 {
         return Err(Error::InvalidGraph(format!(
-            "Attention kv_num_heads must be positive, got {kv_num_heads}"
+            "Attention kv_num_heads must be positive and divide q_num_heads ({q_num_heads}), got {kv_num_heads}"
         )));
     }
 
@@ -304,6 +356,9 @@ pub fn attention(
 
     if let Some(scale) = scale {
         node = node.with_attr(Attribute::float("scale", scale));
+    }
+    if is_causal {
+        node = node.with_attr(Attribute::int("is_causal", 1));
     }
 
     graph.add_node(node);

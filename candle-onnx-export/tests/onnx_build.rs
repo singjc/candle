@@ -212,7 +212,15 @@ fn standard_attention_requests_opset_24() -> candle_onnx_export::Result<()> {
         Shape::from_dims([Dim::from("batch"), Dim::from("seq"), Dim::from(8usize)]),
     );
 
-    let output = ops::attention(&mut graph, q, k, v, None, 2, 2, Some(0.5), "attn")?;
+    let output = ops::attention(
+        &mut graph,
+        q,
+        k,
+        v,
+        None,
+        ops::AttentionOptions::new(2).with_scale(0.5),
+        "attn",
+    )?;
     graph.add_output(output);
 
     assert_eq!(graph.required_opset_version(), Some(24));
