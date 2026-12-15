@@ -53,6 +53,10 @@ pass `onnx.checker` (`full_check=True`).
 | `rms_normalization` | decomposed (opset 18 primitives) | `candle_nn::RmsNorm` |
 | `attention` + `AttentionOptions` | `Attention` (opset 24): MHA, GQA, causal, additive mask | scaled dot-product attention |
 | `conv1d`, `conv1d_with_options` | `Conv` (1D: padding, stride, dilation, groups) | `candle_nn::Conv1d` |
+| `conv2d` + `Conv2dOptions` | `Conv` (2D: padding, stride, dilation, groups) | `candle_nn::Conv2d` |
+| `max_pool2d`, `avg_pool2d` | `MaxPool`, `AveragePool` (no padding) | `max_pool2d_with_stride`, `avg_pool2d_with_stride` |
+| `global_avg_pool` | `GlobalAveragePool` | `mean_keepdim` over spatial axes |
+| `batch_normalization` + `BatchNormParams` | `BatchNormalization` (inference) | `candle_nn::BatchNorm::forward_t(x, false)` |
 | `lstm` + `lstm_params_from_ifgo` | `LSTM` (forward) | `candle_nn::LSTM` |
 | `reduce_sum[_axes]`, `reduce_mean[_axes]` | `ReduceSum`, `ReduceMean` (axes as input, opset 18) | `sum[_keepdim]`, `mean[_keepdim]` |
 | `reshape[_to]`, `flatten`, `transpose` | `Reshape`, `Flatten`, `Transpose` | `reshape`, `permute` |
@@ -79,8 +83,7 @@ exports need them:
   `[batch, seq, heads, dim]` RoPE layout (`rope_thd`), `ConstantOfShape`,
   `Max`/`Min`/`Clip`, `ReduceMax`, `Split`, `LogSoftmax`, and KV-cache
   input/output conventions.
-- CNNs: 2D `Conv`, `ConvTranspose`, pooling (`MaxPool`, `AveragePool`,
-  `GlobalAveragePool`), `BatchNormalization`, `GroupNormalization`,
+- CNNs: `ConvTranspose`, padded pooling, `GroupNormalization`,
   `InstanceNormalization`, `Resize`, `Pad`.
 - Bidirectional LSTM (the raw `lstm` helper accepts a direction, but
   `lstm_params_from_ifgo` only builds single-direction weights), `GRU`.

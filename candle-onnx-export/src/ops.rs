@@ -1488,6 +1488,227 @@ pub fn conv1d_with_options(
     Ok(output)
 }
 
+/// Attributes for [`conv2d`], mirroring Candle's `Conv2dConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conv2dOptions {
+    /// ONNX `pads`: `[top, left, bottom, right]`.
+    pub pads: [i64; 4],
+    /// `[stride_h, stride_w]`.
+    pub strides: [i64; 2],
+    /// `[dilation_h, dilation_w]`.
+    pub dilations: [i64; 2],
+    /// Number of groups (ONNX `group`).
+    pub groups: i64,
+}
+
+impl Default for Conv2dOptions {
+    fn default() -> Self {
+        Self {
+            pads: [0; 4],
+            strides: [1, 1],
+            dilations: [1, 1],
+            groups: 1,
+        }
+    }
+}
+
+impl Conv2dOptions {
+    /// Options equivalent to Candle's `Conv2dConfig { padding, stride, dilation, groups }`,
+    /// which uses the same value for both spatial axes and pads all sides symmetrically.
+    pub fn from_candle(padding: usize, stride: usize, dilation: usize, groups: usize) -> Self {
+        let (p, s, d) = (padding as i64, stride as i64, dilation as i64);
+        Self {
+            pads: [p; 4],
+            strides: [s; 2],
+            dilations: [d; 2],
+            groups: groups as i64,
+        }
+    }
+}
+
+/// Adds a `Conv` node for 2D convolutions, matching `candle_nn::Conv2d`.
+///
+/// `input` is `[batch, channels, height, width]`; `weight` is an initializer of shape
+/// `[out_channels, in_channels / groups, kernel_h, kernel_w]`.
+pub fn conv2d(
+    graph: &mut OnnxGraph,
+    input: Value,
+    weight: &str,
+    bias: Option<&str>,
+    options: Conv2dOptions,
+    output_name: &str,
+) -> Result<Value> {
+    if !graph.has_initializer(weight) {
+        return Err(Error::MissingTensor(weight.to_string()));
+    }
+    if let Some(bias) = bias {
+        if !graph.has_initializer(bias) {
+            return Err(Error::MissingTensor(bias.to_string()));
+        }
+    }
+    let weight_dims = initializer_dims(graph, weight).unwrap_or_default();
+    let [out_channels, _, kh, kw] = weight_dims[..] else {
+        return Err(Error::InvalidGraph(format!(
+            "conv2d weight {weight} must be 4D, got {weight_dims:?}"
+        )));
+    };
+    let out_shape = shape_infer::sliding_window(
+        &input.shape,
+        Some(Dim::Fixed(out_channels)),
+        &[kh, kw],
+        &options.pads,
+        &options.strides,
+        &options.dilations,
+    );
+    let mut inputs = vec![Operand::from(&input), Operand::named(weight)];
+    if let Some(bias) = bias {
+        inputs.push(Operand::named(bias));
+    }
+    let mut attrs = vec![
+        Attribute::ints("pads", options.pads.to_vec()),
+        Attribute::ints("strides", options.strides.to_vec()),
+        Attribute::ints("dilations", options.dilations.to_vec()),
+    ];
+    if options.groups != 1 {
+        attrs.push(Attribute::int("group", options.groups));
+    }
+    let output = Value::new(output_name, input.elem_type, out_shape);
+    add_plain_node(graph, "Conv", &inputs, &output, attrs);
+    Ok(output)
+}
+
+/// Adds a `MaxPool` node over `[batch, channels, height, width]` without padding, matching
+/// `Tensor::max_pool2d_with_stride(kernel, stride)`.
+pub fn max_pool2d(
+    graph: &mut OnnxGraph,
+    input: Value,
+    kernel: [i64; 2],
+    strides: [i64; 2],
+    output_name: &str,
+) -> Result<Value> {
+    pool2d(graph, "MaxPool", input, kernel, strides, output_name)
+}
+
+/// Adds an `AveragePool` node over `[batch, channels, height, width]` without padding, matching
+/// `Tensor::avg_pool2d_with_stride(kernel, stride)`.
+pub fn avg_pool2d(
+    graph: &mut OnnxGraph,
+    input: Value,
+    kernel: [i64; 2],
+    strides: [i64; 2],
+    output_name: &str,
+) -> Result<Value> {
+    pool2d(graph, "AveragePool", input, kernel, strides, output_name)
+}
+
+fn pool2d(
+    graph: &mut OnnxGraph,
+    op_type: &str,
+    input: Value,
+    kernel: [i64; 2],
+    strides: [i64; 2],
+    output_name: &str,
+) -> Result<Value> {
+    if kernel.iter().chain(&strides).any(|&v| v <= 0) {
+        return Err(Error::InvalidGraph(format!(
+            "{op_type} kernel {kernel:?} and strides {strides:?} must be positive"
+        )));
+    }
+    let out_shape =
+        shape_infer::sliding_window(&input.shape, None, &kernel, &[0; 4], &strides, &[1, 1]);
+    let output = Value::new(output_name, input.elem_type, out_shape);
+    add_plain_node(
+        graph,
+        op_type,
+        &[Operand::from(input)],
+        &output,
+        vec![
+            Attribute::ints("kernel_shape", kernel.to_vec()),
+            Attribute::ints("strides", strides.to_vec()),
+        ],
+    );
+    Ok(output)
+}
+
+/// Adds a `GlobalAveragePool` node: the mean over every spatial axis, keeping them as size 1
+/// (e.g. `x.mean_keepdim(D::Minus1)?.mean_keepdim(D::Minus2)` for `[n, c, h, w]`).
+pub fn global_avg_pool(graph: &mut OnnxGraph, input: Value, output_name: &str) -> Result<Value> {
+    let out_shape = match shape_infer::known(&input.shape) {
+        Some([n, c, rest @ ..]) => Shape::from_dims(
+            [n.clone(), c.clone()]
+                .into_iter()
+                .chain(rest.iter().map(|_| Dim::Fixed(1)))
+                .collect::<Vec<_>>(),
+        ),
+        _ => Shape::unknown(),
+    };
+    let output = Value::new(output_name, input.elem_type, out_shape);
+    add_plain_node(
+        graph,
+        "GlobalAveragePool",
+        &[Operand::from(input)],
+        &output,
+        Vec::new(),
+    );
+    Ok(output)
+}
+
+/// Per-channel `[channels]` operands for [`batch_normalization`], usually initializers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchNormParams {
+    /// `gamma` / candle `weight`.
+    pub scale: Operand,
+    /// `beta` / candle `bias`.
+    pub bias: Operand,
+    /// Running mean.
+    pub mean: Operand,
+    /// Running variance.
+    pub var: Operand,
+}
+
+impl BatchNormParams {
+    /// Groups the four per-channel operands.
+    pub fn new(
+        scale: impl Into<Operand>,
+        bias: impl Into<Operand>,
+        mean: impl Into<Operand>,
+        var: impl Into<Operand>,
+    ) -> Self {
+        Self {
+            scale: scale.into(),
+            bias: bias.into(),
+            mean: mean.into(),
+            var: var.into(),
+        }
+    }
+}
+
+/// Adds an inference-mode `BatchNormalization` node, matching `candle_nn::BatchNorm` with
+/// `forward_t(x, false)`: `(x - mean) / sqrt(var + epsilon) * scale + bias` over axis 1.
+pub fn batch_normalization(
+    graph: &mut OnnxGraph,
+    input: Value,
+    params: BatchNormParams,
+    epsilon: f32,
+    output_name: &str,
+) -> Result<Value> {
+    let output = Value::new(output_name, input.elem_type, input.shape.clone());
+    add_plain_node(
+        graph,
+        "BatchNormalization",
+        &[
+            Operand::from(input),
+            params.scale,
+            params.bias,
+            params.mean,
+            params.var,
+        ],
+        &output,
+        vec![Attribute::float("epsilon", epsilon)],
+    );
+    Ok(output)
+}
+
 /// ONNX `LSTM` parameters converted from Candle/PyTorch layout. See [`lstm_params_from_ifgo`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LstmParams {

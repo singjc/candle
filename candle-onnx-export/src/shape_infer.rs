@@ -313,6 +313,38 @@ pub(crate) fn conv1d(
     Shape::from_dims([batch, out_channels, out_length])
 }
 
+/// N-d sliding window (`Conv`, `MaxPool`, `AveragePool` with floor rounding) over
+/// `[batch, channels, *spatial]`. `pads` uses the ONNX layout `[begin_0.., end_0..]`.
+/// `channels` overrides the channel dim (conv: weight out-channels; pooling: `None` keeps it).
+pub(crate) fn sliding_window(
+    input: &Shape,
+    channels: Option<Dim>,
+    kernel: &[i64],
+    pads: &[i64],
+    strides: &[i64],
+    dilations: &[i64],
+) -> Shape {
+    let n = kernel.len();
+    let Some(dims) = known(input).filter(|dims| dims.len() == n + 2) else {
+        let mut out = vec![Dim::Unknown; n + 2];
+        if let Some(c) = channels {
+            out[1] = c;
+        }
+        return Shape::from_dims(out);
+    };
+    let mut out = vec![dims[0].clone(), channels.unwrap_or_else(|| dims[1].clone())];
+    for i in 0..n {
+        out.push(match &dims[i + 2] {
+            Dim::Fixed(len) if strides[i] > 0 => {
+                let span = dilations[i] * (kernel[i] - 1) + 1;
+                Dim::Fixed((len + pads[i] + pads[i + n] - span).div_euclid(strides[i]) + 1)
+            }
+            _ => Dim::Unknown,
+        });
+    }
+    Shape::from_dims(out)
+}
+
 /// `Attention` (opset 24): `[b, s_q, q_heads * v_head_dim]` for 3D inputs,
 /// `[b, q_heads, s_q, v_head_dim]` for 4D inputs.
 pub(crate) fn attention(q: &Shape, v: &Shape, q_heads: i64, kv_heads: i64) -> Shape {

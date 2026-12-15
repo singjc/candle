@@ -17,6 +17,7 @@
 
 mod harness;
 
+mod cnn;
 mod elementwise;
 mod masks;
 mod models;
