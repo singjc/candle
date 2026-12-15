@@ -64,6 +64,7 @@ pub mod proto;
 mod tensor;
 mod traits;
 
+#[cfg(feature = "candle")]
 pub mod candle;
 
 pub use dtype::TensorElementType;

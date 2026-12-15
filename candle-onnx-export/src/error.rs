@@ -49,6 +49,7 @@ pub enum Error {
     Decode(#[from] prost::DecodeError),
 
     /// Candle returned an error while converting a tensor.
+    #[cfg(feature = "candle")]
     #[error("candle error: {0}")]
     Candle(#[from] candle_core::Error),
 }

@@ -29,9 +29,10 @@ the relevant weights, shapes, and control-flow decisions.
     `Transpose`, `Squeeze`, `Unsqueeze`, `Gather`, `Cast`
   - reductions: `ReduceSum`, `ReduceMean`
   - transformer-friendly `LayerNormalization`
-  - `Conv`
+  - 1D `Conv` (`conv1d`)
   - low-level `LSTM` helper
-- Candle tensor-to-initializer conversion behind the default `candle` feature.
+- Candle tensor-to-initializer conversion behind the default `candle` feature
+  (see [Candle versions](#candle-versions)).
 - A `ToOnnx` trait for adding export implementations beside model/layer code.
 
 ## Scope
@@ -48,6 +49,28 @@ This crate covers the reusable export layer:
 Model-specific exporters still live best beside the model definitions. That is
 where code has access to private fields, checkpoint naming conventions, dynamic
 shape decisions, and architecture-specific behavior.
+
+## Candle versions
+
+Only `candle_onnx_export::candle::tensor_to_initializer` depends on
+`candle-core`. The graph builder, op helpers, `ToOnnx`, and protobuf writer do
+not depend on candle at all.
+
+- If your project uses the same candle release as this crate, keep the default
+  `candle` feature and convert tensors with `tensor_to_initializer`.
+- If your project is pinned to a different candle release, disable default
+  features so a second `candle-core` is not compiled into your tree, and build
+  initializers from host data instead:
+
+  ```toml
+  candle-onnx-export = { version = "0.11", default-features = false }
+  ```
+
+  ```rust,ignore
+  let values = tensor.flatten_all()?.to_vec1::<f32>()?; // your candle version
+  let dims: Vec<i64> = tensor.dims().iter().map(|&d| d as i64).collect();
+  graph.add_initializer(TensorData::from_f32("layer.weight", &dims, &values)?);
+  ```
 
 ## Building
 
