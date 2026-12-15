@@ -60,6 +60,12 @@ pass `onnx.checker` (`full_check=True`).
 | `concat`, `squeeze[_axes]`, `unsqueeze[_axes]` | `Concat`, `Squeeze`, `Unsqueeze` | `cat`, `squeeze`, `unsqueeze` |
 | `gather` | `Gather` | `candle_nn::Embedding`, `index_select` |
 | `cast`, `shape`, `constant` | `Cast`, `Shape`, `Constant` | `to_dtype`, `dims` |
+| `equal`, `less[_or_equal]`, `greater[_or_equal]`, `not` | `Equal`, `Less`, `LessOrEqual`, `Greater`, `GreaterOrEqual`, `Not` (`BOOL` output) | `broadcast_eq`/`lt`/`le`/`gt`/`ge`/`ne` |
+| `where_cond` | `Where` | `Tensor::where_cond` (masked fill) |
+| `expand` / `expand_to` | `Expand` | `broadcast_as` |
+| `trilu` | `Trilu` | `Tensor::tril2` / `triu2` masks |
+| `range` / `range_i64` | `Range` | `Tensor::arange_step` |
+| `rope` / `rope_interleaved` | decomposed (`Slice`, `Mul`, `Concat`) | `candle_nn::rotary_emb::rope` / `rope_i` |
 | `dropout_eval_identity` | (no node) | inference-mode dropout |
 
 Anything else can be emitted with `OnnxGraph::add_node(Node::new(...))`.
@@ -69,10 +75,10 @@ Anything else can be emitted with `OnnxGraph::add_node(Node::new(...))`.
 Not covered by helpers yet, roughly in order of how often transformer and CNN
 exports need them:
 
-- Transformers: a SwiGLU helper (compose `silu` + `mul` today), rotary embeddings (`RotaryEmbedding`, opset 23, or a
-  decomposed form), mask construction (`Where`, `Equal`, `Expand`, `Range`,
-  `ConstantOfShape`, `Trilu`), `Max`/`Min`/`Clip`, `ReduceMax`, `Split`,
-  `LogSoftmax`, and KV-cache input/output conventions.
+- Transformers: a SwiGLU helper (compose `silu` + `mul` today), the
+  `[batch, seq, heads, dim]` RoPE layout (`rope_thd`), `ConstantOfShape`,
+  `Max`/`Min`/`Clip`, `ReduceMax`, `Split`, `LogSoftmax`, and KV-cache
+  input/output conventions.
 - CNNs: 2D `Conv`, `ConvTranspose`, pooling (`MaxPool`, `AveragePool`,
   `GlobalAveragePool`), `BatchNormalization`, `GroupNormalization`,
   `InstanceNormalization`, `Resize`, `Pad`.

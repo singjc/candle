@@ -545,6 +545,378 @@ where
     mul(graph, normed, scale, output_name)
 }
 
+/// Adds an `Equal` node. The output is `BOOL`; candle's `Tensor::eq` returns `u8`, so [`cast`]
+/// the result if a numeric mask is needed.
+pub fn equal<L, R>(graph: &mut OnnxGraph, lhs: L, rhs: R, output_name: &str) -> Result<Value>
+where
+    L: Into<Operand>,
+    R: Into<Operand>,
+{
+    compare_like(graph, "Equal", lhs, rhs, output_name)
+}
+
+/// Adds a `Less` node (`BOOL` output), matching `Tensor::lt`.
+pub fn less<L, R>(graph: &mut OnnxGraph, lhs: L, rhs: R, output_name: &str) -> Result<Value>
+where
+    L: Into<Operand>,
+    R: Into<Operand>,
+{
+    compare_like(graph, "Less", lhs, rhs, output_name)
+}
+
+/// Adds a `LessOrEqual` node (`BOOL` output), matching `Tensor::le`.
+pub fn less_or_equal<L, R>(
+    graph: &mut OnnxGraph,
+    lhs: L,
+    rhs: R,
+    output_name: &str,
+) -> Result<Value>
+where
+    L: Into<Operand>,
+    R: Into<Operand>,
+{
+    compare_like(graph, "LessOrEqual", lhs, rhs, output_name)
+}
+
+/// Adds a `Greater` node (`BOOL` output), matching `Tensor::gt`.
+pub fn greater<L, R>(graph: &mut OnnxGraph, lhs: L, rhs: R, output_name: &str) -> Result<Value>
+where
+    L: Into<Operand>,
+    R: Into<Operand>,
+{
+    compare_like(graph, "Greater", lhs, rhs, output_name)
+}
+
+/// Adds a `GreaterOrEqual` node (`BOOL` output), matching `Tensor::ge`.
+pub fn greater_or_equal<L, R>(
+    graph: &mut OnnxGraph,
+    lhs: L,
+    rhs: R,
+    output_name: &str,
+) -> Result<Value>
+where
+    L: Into<Operand>,
+    R: Into<Operand>,
+{
+    compare_like(graph, "GreaterOrEqual", lhs, rhs, output_name)
+}
+
+/// Adds a logical `Not` node on a `BOOL` tensor. Combine with [`equal`] for `Tensor::ne`.
+pub fn not(graph: &mut OnnxGraph, input: Value, output_name: &str) -> Result<Value> {
+    unary_like(graph, "Not", input, output_name)
+}
+
+/// Adds a `Where` node: `condition ? on_true : on_false`, with multidirectional broadcasting.
+///
+/// Matches `condition.where_cond(on_true, on_false)` in candle, except that ONNX requires a
+/// `BOOL` condition (candle uses `u8`/`u32`; [`cast`] a numeric mask to `BOOL` first).
+pub fn where_cond<C, T, F>(
+    graph: &mut OnnxGraph,
+    condition: C,
+    on_true: T,
+    on_false: F,
+    output_name: &str,
+) -> Result<Value>
+where
+    C: Into<Operand>,
+    T: Into<Operand>,
+    F: Into<Operand>,
+{
+    let (condition, on_true, on_false) = (condition.into(), on_true.into(), on_false.into());
+    let elem_type = on_true
+        .elem_type
+        .or(on_false.elem_type)
+        .or_else(|| initializer_elem_type(graph, &on_true.name))
+        .or_else(|| initializer_elem_type(graph, &on_false.name))
+        .unwrap_or(TensorElementType::Float32);
+    let shapes = [&condition, &on_true, &on_false].map(|o| operand_shape(graph, o));
+    let shape = match shapes {
+        [Some(c), Some(t), Some(f)] => {
+            let ct = shape_infer::broadcast(&c, &t);
+            match shape_infer::known(&ct) {
+                Some(ct) => shape_infer::broadcast(ct, &f),
+                None => Shape::unknown(),
+            }
+        }
+        _ => Shape::unknown(),
+    };
+    let output = Value::new(output_name, elem_type, shape);
+    add_plain_node(
+        graph,
+        "Where",
+        &[condition, on_true, on_false],
+        &output,
+        Vec::new(),
+    );
+    Ok(output)
+}
+
+/// Adds an `Expand` node using an existing `INT64` shape operand.
+///
+/// ONNX `Expand` broadcasts in both directions (a target dim of `1` keeps the input dim), which
+/// is a superset of candle's `Tensor::broadcast_as`.
+pub fn expand<S>(graph: &mut OnnxGraph, input: Value, shape: S, output_name: &str) -> Result<Value>
+where
+    S: Into<Operand>,
+{
+    let shape = shape.into();
+    let out_shape = match (
+        operand_shape(graph, &Operand::from(&input)),
+        initializer_i64(graph, &shape.name),
+    ) {
+        (Some(dims), Some(target)) => shape_infer::broadcast(
+            &dims,
+            &target.iter().copied().map(Dim::Fixed).collect::<Vec<_>>(),
+        ),
+        _ => Shape::unknown(),
+    };
+    let output = Value::new(output_name, input.elem_type, out_shape);
+    add_plain_node(
+        graph,
+        "Expand",
+        &[Operand::from(input), shape],
+        &output,
+        Vec::new(),
+    );
+    Ok(output)
+}
+
+/// Adds an `Expand` node and creates an `INT64` initializer for the target shape.
+pub fn expand_to(
+    graph: &mut OnnxGraph,
+    input: Value,
+    dims: &[i64],
+    output_name: &str,
+) -> Result<Value> {
+    let shape_name = graph.unique_name("expand_shape");
+    graph.add_initializer(TensorData::vec_i64(shape_name.clone(), dims)?);
+    expand(graph, input, shape_name, output_name)
+}
+
+/// Adds a `Trilu` node over the last two axes.
+///
+/// `upper = false` keeps the lower triangle (`j <= i + k`), `upper = true` keeps the upper
+/// triangle (`j >= i + k`). For a `[n, n]` tensor of ones this matches candle's
+/// `Tensor::tril2(n)` / `Tensor::triu2(n)` at `k = 0`.
+pub fn trilu(
+    graph: &mut OnnxGraph,
+    input: Value,
+    k: i64,
+    upper: bool,
+    output_name: &str,
+) -> Result<Value> {
+    let k_name = graph.unique_name("trilu_k");
+    graph.add_initializer(TensorData::scalar_i64(k_name.clone(), k)?);
+    let output = Value::new(output_name, input.elem_type, input.shape.clone());
+    add_plain_node(
+        graph,
+        "Trilu",
+        &[Operand::from(input), Operand::named(k_name)],
+        &output,
+        vec![Attribute::int("upper", i64::from(upper))],
+    );
+    Ok(output)
+}
+
+/// Adds a `Range` node from scalar `start`, `limit` and `delta` operands of the same type.
+///
+/// The output is 1D with a data-dependent length. See [`range_i64`] for static bounds.
+pub fn range<S, L, D>(
+    graph: &mut OnnxGraph,
+    start: S,
+    limit: L,
+    delta: D,
+    output_name: &str,
+) -> Result<Value>
+where
+    S: Into<Operand>,
+    L: Into<Operand>,
+    D: Into<Operand>,
+{
+    let (start, limit, delta) = (start.into(), limit.into(), delta.into());
+    let elem_type = start
+        .elem_type
+        .or_else(|| initializer_elem_type(graph, &start.name))
+        .unwrap_or(TensorElementType::Int64);
+    let output = Value::new(output_name, elem_type, Shape::from_dims([Dim::Unknown]));
+    add_plain_node(graph, "Range", &[start, limit, delta], &output, Vec::new());
+    Ok(output)
+}
+
+/// Adds an `INT64` `Range` node with static bounds, matching `Tensor::arange_step`.
+pub fn range_i64(
+    graph: &mut OnnxGraph,
+    start: i64,
+    limit: i64,
+    delta: i64,
+    output_name: &str,
+) -> Result<Value> {
+    if delta == 0 {
+        return Err(Error::InvalidGraph(
+            "Range delta must be non-zero".to_string(),
+        ));
+    }
+    let mut names = Vec::with_capacity(3);
+    for (prefix, value) in [
+        ("range_start", start),
+        ("range_limit", limit),
+        ("range_delta", delta),
+    ] {
+        let name = graph.unique_name(prefix);
+        graph.add_initializer(TensorData::scalar_i64(name.clone(), value)?);
+        names.push(name);
+    }
+    let [start_name, limit_name, delta_name]: [String; 3] =
+        names.try_into().expect("three range operands");
+    let mut output = range(graph, start_name, limit_name, delta_name, output_name)?;
+    let len = ((limit - start) as f64 / delta as f64).ceil().max(0.0) as i64;
+    output.shape = Shape::from_dims([Dim::Fixed(len)]);
+    Ok(output)
+}
+
+/// Adds rotary position embeddings in the non-interleaved ("rotate half") layout, matching
+/// `candle_nn::rotary_emb::rope`.
+///
+/// `input` is `[batch, heads, seq, head_dim]` with a statically known `head_dim`; `cos` and `sin`
+/// are `[seq, head_dim / 2]` (or anything that broadcasts against `[.., seq, head_dim / 2]`).
+/// The result is `cat(x1 * cos - x2 * sin, x1 * sin + x2 * cos)` where `x1`/`x2` are the two
+/// halves of the last axis.
+pub fn rope<C, S>(
+    graph: &mut OnnxGraph,
+    input: Value,
+    cos: C,
+    sin: S,
+    output_name: &str,
+) -> Result<Value>
+where
+    C: Into<Operand>,
+    S: Into<Operand>,
+{
+    let head_dim = match input.shape.dims.last() {
+        Some(Dim::Fixed(d)) if d % 2 == 0 => *d,
+        _ => {
+            return Err(Error::InvalidGraph(format!(
+                "rope requires a static, even last dimension on {}",
+                input.name
+            )))
+        }
+    };
+    let half = head_dim / 2;
+    let x1_name = graph.unique_name("rope_x1");
+    let x1 = slice_i64(
+        graph,
+        input.clone(),
+        &[0],
+        &[half],
+        Some(&[-1]),
+        None,
+        &x1_name,
+    )?;
+    let x2_name = graph.unique_name("rope_x2");
+    let x2 = slice_i64(
+        graph,
+        input,
+        &[half],
+        &[head_dim],
+        Some(&[-1]),
+        None,
+        &x2_name,
+    )?;
+    let (lo, hi) = rotate_pair(graph, x1, x2, cos.into(), sin.into(), "rope")?;
+    concat(graph, &[lo, hi], -1, output_name)
+}
+
+/// Adds rotary position embeddings in the interleaved layout (pairs `(x[2i], x[2i + 1])`),
+/// matching `candle_nn::rotary_emb::rope_i`.
+///
+/// `input` is `[batch, heads, seq, head_dim]`; `cos` and `sin` are `[seq, head_dim / 2]`.
+pub fn rope_interleaved<C, S>(
+    graph: &mut OnnxGraph,
+    input: Value,
+    cos: C,
+    sin: S,
+    output_name: &str,
+) -> Result<Value>
+where
+    C: Into<Operand>,
+    S: Into<Operand>,
+{
+    let rank = shape_infer::known(&input.shape)
+        .map(<[Dim]>::len)
+        .ok_or_else(|| {
+            Error::InvalidGraph(format!(
+                "rope_interleaved requires a known rank on {}",
+                input.name
+            ))
+        })?;
+    // Prefer exact target dims; fall back to `0`/`-1` placeholders for dynamic axes.
+    let target = input
+        .shape
+        .dims
+        .iter()
+        .enumerate()
+        .map(|(i, dim)| match dim {
+            Dim::Fixed(d) => *d,
+            _ if i + 1 == rank => -1,
+            _ => 0,
+        })
+        .collect::<Vec<_>>();
+    let x0_name = graph.unique_name("rope_i_x0");
+    let x0 = slice_i64(
+        graph,
+        input.clone(),
+        &[0],
+        &[i64::MAX],
+        Some(&[-1]),
+        Some(&[2]),
+        &x0_name,
+    )?;
+    let x1_name = graph.unique_name("rope_i_x1");
+    let x1 = slice_i64(
+        graph,
+        input,
+        &[1],
+        &[i64::MAX],
+        Some(&[-1]),
+        Some(&[2]),
+        &x1_name,
+    )?;
+    let (even, odd) = rotate_pair(graph, x0, x1, cos.into(), sin.into(), "rope_i")?;
+    let even_name = graph.unique_name("rope_i_even");
+    let even = unsqueeze_axes(graph, even, &[-1], &even_name)?;
+    let odd_name = graph.unique_name("rope_i_odd");
+    let odd = unsqueeze_axes(graph, odd, &[-1], &odd_name)?;
+    let pairs_name = graph.unique_name("rope_i_pairs");
+    let pairs = concat(graph, &[even, odd], -1, &pairs_name)?;
+    reshape_to(graph, pairs, &target, output_name)
+}
+
+/// `(a * cos - b * sin, a * sin + b * cos)`.
+fn rotate_pair(
+    graph: &mut OnnxGraph,
+    a: Value,
+    b: Value,
+    cos: Operand,
+    sin: Operand,
+    prefix: &str,
+) -> Result<(Value, Value)> {
+    let tmp =
+        |graph: &mut OnnxGraph, suffix: &str| graph.unique_name(&format!("{prefix}_{suffix}"));
+    let n = tmp(graph, "a_cos");
+    let a_cos = mul(graph, a.clone(), cos.clone(), &n)?;
+    let n = tmp(graph, "b_sin");
+    let b_sin = mul(graph, b.clone(), sin.clone(), &n)?;
+    let n = tmp(graph, "a_sin");
+    let a_sin = mul(graph, a, sin, &n)?;
+    let n = tmp(graph, "b_cos");
+    let b_cos = mul(graph, b, cos, &n)?;
+    let n = tmp(graph, "first");
+    let first = sub(graph, a_cos, b_sin, &n)?;
+    let n = tmp(graph, "second");
+    let second = add(graph, a_sin, b_cos, &n)?;
+    Ok((first, second))
+}
+
 /// Adds a `Cast` node.
 pub fn cast(
     graph: &mut OnnxGraph,
@@ -1307,6 +1679,22 @@ where
     };
     let output = Value::new(output_name, elem_type, shape);
     add_plain_node(graph, op_type, &[lhs, rhs], &output, Vec::new());
+    Ok(output)
+}
+
+fn compare_like<L, R>(
+    graph: &mut OnnxGraph,
+    op_type: &str,
+    lhs: L,
+    rhs: R,
+    output_name: &str,
+) -> Result<Value>
+where
+    L: Into<Operand>,
+    R: Into<Operand>,
+{
+    let mut output = binary_like(graph, op_type, lhs, rhs, output_name)?;
+    output.elem_type = TensorElementType::Bool;
     Ok(output)
 }
 

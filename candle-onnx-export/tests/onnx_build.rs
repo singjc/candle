@@ -317,3 +317,39 @@ fn op_helpers_track_output_shapes() -> candle_onnx_export::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn mask_and_rope_helpers_validate_and_infer_shapes() -> candle_onnx_export::Result<()> {
+    let mut graph = OnnxGraph::new("masks");
+    let x = graph.add_input(
+        "x",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::Fixed(4), Dim::Fixed(7)]),
+    );
+
+    // Odd or dynamic head dims cannot be split in half statically.
+    assert!(ops::rope(&mut graph, x.clone(), "cos", "sin", "r").is_err());
+    assert!(ops::range_i64(&mut graph, 0, 4, 0, "bad_range").is_err());
+
+    for (start, limit, delta, len) in [(0, 10, 3, 4), (5, -4, -2, 5), (3, 3, 1, 0), (0, 3, -1, 0)] {
+        let r = ops::range_i64(&mut graph, start, limit, delta, "r")?;
+        assert_eq!(r.shape.dims, vec![Dim::Fixed(len)]);
+        assert_eq!(r.elem_type, TensorElementType::Int64);
+    }
+
+    let mask = ops::less(&mut graph, x.clone(), x.clone(), "lt")?;
+    assert_eq!(mask.elem_type, TensorElementType::Bool);
+    assert_eq!(mask.shape, x.shape);
+
+    let y = ops::expand_to(&mut graph, x.clone(), &[2, 1, 4, 1], "expanded")?;
+    assert_eq!(
+        y.shape.dims,
+        vec![
+            Dim::Fixed(2),
+            Dim::from("batch"),
+            Dim::Fixed(4),
+            Dim::Fixed(7)
+        ]
+    );
+    Ok(())
+}
