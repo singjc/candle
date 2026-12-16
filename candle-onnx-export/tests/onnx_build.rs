@@ -274,6 +274,35 @@ fn unknown_rank_outputs_are_not_declared_as_scalars() -> candle_onnx_export::Res
 }
 
 #[test]
+fn scalar_shapes_are_distinct_from_unknown_rank() -> candle_onnx_export::Result<()> {
+    assert_ne!(Shape::scalar(), Shape::unknown());
+    assert_eq!(Shape::scalar().rank(), Some(0));
+    assert_eq!(Shape::unknown().rank(), None);
+    assert_eq!(Shape::default(), Shape::unknown());
+
+    // A `Constant` scalar keeps rank 0, so `Expand` can infer its output from the target alone.
+    let mut graph = OnnxGraph::new("scalars");
+    let one = ops::constant(&mut graph, TensorData::scalar_f32("one", 1.0)?, "one")?;
+    assert_eq!(one.shape, Shape::scalar());
+    let ones = ops::expand_to(&mut graph, one, &[2, 3], "ones")?;
+    assert_eq!(ones.shape, Shape::from_dims([Dim::Fixed(2), Dim::Fixed(3)]));
+    // Reducing every axis without keepdims gives a scalar output, written as an empty dim list.
+    let total = ops::reduce_sum(&mut graph, ones, None, false, "total")?;
+    assert_eq!(total.shape, Shape::scalar());
+    graph.add_output(total);
+
+    let model = graph.to_model_proto(&ExportOptions::default());
+    let output = &model.graph.expect("graph").output[0];
+    let Some(candle_onnx_export::onnx_proto::type_proto::Value::TensorType(tensor)) =
+        output.r#type.as_ref().and_then(|t| t.value.as_ref())
+    else {
+        panic!("tensor type expected");
+    };
+    assert_eq!(tensor.shape.as_ref().map(|s| s.dim.len()), Some(0));
+    Ok(())
+}
+
+#[test]
 fn op_helpers_track_output_shapes() -> candle_onnx_export::Result<()> {
     let mut graph = OnnxGraph::new("shapes");
     let x = graph.add_input(
@@ -285,34 +314,37 @@ fn op_helpers_track_output_shapes() -> candle_onnx_export::Result<()> {
 
     let y = ops::linear(&mut graph, x.clone(), "w", None, "y")?;
     assert_eq!(
-        y.shape.dims,
+        y.shape.dims().unwrap(),
         [Dim::from("batch"), Dim::from("seq"), Dim::from(4usize)]
     );
 
     let t = ops::transpose(&mut graph, y, &[0, 2, 1], "t")?;
     assert_eq!(
-        t.shape.dims,
+        t.shape.dims().unwrap(),
         [Dim::from("batch"), Dim::from(4usize), Dim::from("seq")]
     );
 
     let r = ops::reduce_mean_axes(&mut graph, t, &[-1], false, "r")?;
-    assert_eq!(r.shape.dims, [Dim::from("batch"), Dim::from(4usize)]);
+    assert_eq!(
+        r.shape.dims().unwrap(),
+        [Dim::from("batch"), Dim::from(4usize)]
+    );
 
     let u = ops::unsqueeze_axes(&mut graph, r, &[1], "u")?;
     assert_eq!(
-        u.shape.dims,
+        u.shape.dims().unwrap(),
         [Dim::from("batch"), Dim::from(1usize), Dim::from(4usize)]
     );
 
     let s = ops::slice_i64(&mut graph, x, &[2], &[-2], Some(&[2]), None, "s")?;
     assert_eq!(
-        s.shape.dims,
+        s.shape.dims().unwrap(),
         [Dim::from("batch"), Dim::from("seq"), Dim::from(4usize)]
     );
 
     let b = ops::add(&mut graph, u, s, "b")?;
     assert_eq!(
-        b.shape.dims,
+        b.shape.dims().unwrap(),
         [Dim::from("batch"), Dim::from("seq"), Dim::from(4usize)]
     );
     Ok(())
@@ -333,7 +365,7 @@ fn mask_and_rope_helpers_validate_and_infer_shapes() -> candle_onnx_export::Resu
 
     for (start, limit, delta, len) in [(0, 10, 3, 4), (5, -4, -2, 5), (3, 3, 1, 0), (0, 3, -1, 0)] {
         let r = ops::range_i64(&mut graph, start, limit, delta, "r")?;
-        assert_eq!(r.shape.dims, vec![Dim::Fixed(len)]);
+        assert_eq!(r.shape.dims().unwrap(), vec![Dim::Fixed(len)]);
         assert_eq!(r.elem_type, TensorElementType::Int64);
     }
 
@@ -343,7 +375,7 @@ fn mask_and_rope_helpers_validate_and_infer_shapes() -> candle_onnx_export::Resu
 
     let y = ops::expand_to(&mut graph, x.clone(), &[2, 1, 4, 1], "expanded")?;
     assert_eq!(
-        y.shape.dims,
+        y.shape.dims().unwrap(),
         vec![
             Dim::Fixed(2),
             Dim::from("batch"),
@@ -398,7 +430,7 @@ fn recurrent_and_conv_transpose_helpers_validate_inputs() -> candle_onnx_export:
     let y = ops::conv_transpose1d(&mut graph, x.clone(), "w3", None, options, "y")?;
     // (7 - 1) * 2 + 1 + (3 - 1) + 1 - 2 = 14, channels = 3 * groups.
     assert_eq!(
-        y.shape.dims,
+        y.shape.dims().unwrap(),
         vec![Dim::from("batch"), Dim::Fixed(6), Dim::Fixed(14)]
     );
 

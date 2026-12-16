@@ -47,7 +47,7 @@ fn conv2d_matches_candle() -> TestResult {
         let options = Conv2dOptions::from_candle(padding, stride, dilation, groups);
         let y = ops::conv2d(&mut graph, x_in, "w", Some("b"), options, "y")?;
         assert_eq!(
-            y.shape.dims,
+            y.shape.dims().unwrap(),
             fixed(expected.dims()),
             "{case}: inferred shape"
         );
@@ -82,7 +82,7 @@ fn pooling_matches_candle() -> TestResult {
             ops::avg_pool2d(&mut graph, x_in, kernel, stride, "y")?
         };
         assert_eq!(
-            y.shape.dims,
+            y.shape.dims().unwrap(),
             fixed(expected.dims()),
             "{case}: inferred shape"
         );
@@ -94,7 +94,7 @@ fn pooling_matches_candle() -> TestResult {
     let mut graph = OnnxGraph::new("global_avg_pool");
     let x_in = input_like(&mut graph, "x", &x);
     let y = ops::global_avg_pool(&mut graph, x_in, "y")?;
-    assert_eq!(y.shape.dims, fixed(&[2, 3, 1, 1]));
+    assert_eq!(y.shape.dims().unwrap(), fixed(&[2, 3, 1, 1]));
     graph.add_output(y);
     check("global_avg_pool", &graph, &[("x", &x)], &expected, Tol::F32)
 }
@@ -174,7 +174,7 @@ fn batch_norm_matches_candle() -> TestResult {
     let h = ops::relu(&mut graph, h, "relu")?;
     let h = ops::max_pool2d(&mut graph, h, [2, 2], [2, 2], "pool")?;
     let y = ops::global_avg_pool(&mut graph, h, "y")?;
-    assert_eq!(y.shape.dims, fixed(&[1, 5, 1, 1]));
+    assert_eq!(y.shape.dims().unwrap(), fixed(&[1, 5, 1, 1]));
     graph.add_output(y);
     check("cnn_stem", &graph, &[("x", &input)], &expected, Tol::F32)
 }
@@ -223,7 +223,7 @@ fn conv_transpose_matches_candle() -> TestResult {
             ConvTransposeOptions::from_candle(padding, output_padding, stride, dilation, groups);
         let y = ops::conv_transpose1d(&mut graph, x_in, "w", Some("b"), options, "y")?;
         assert_eq!(
-            y.shape.dims,
+            y.shape.dims().unwrap(),
             fixed(expected.dims()),
             "{case}: inferred shape"
         );
@@ -260,7 +260,7 @@ fn conv_transpose_matches_candle() -> TestResult {
             ConvTransposeOptions::from_candle(padding, output_padding, stride, dilation, 1);
         let y = ops::conv_transpose2d(&mut graph, x_in, "w", Some("b"), options, "y")?;
         assert_eq!(
-            y.shape.dims,
+            y.shape.dims().unwrap(),
             fixed(expected.dims()),
             "{case}: inferred shape"
         );
@@ -298,7 +298,11 @@ fn group_norm_matches_candle() -> TestResult {
             eps as f32,
             "y",
         )?;
-        assert_eq!(y.shape.dims, fixed(&dims), "{case}: inferred shape");
+        assert_eq!(
+            y.shape.dims().unwrap(),
+            fixed(&dims),
+            "{case}: inferred shape"
+        );
         graph.add_output(y);
         check(case, &graph, &[("x", &x)], &expected, Tol::F32)?;
     }

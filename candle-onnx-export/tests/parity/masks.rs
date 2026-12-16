@@ -84,7 +84,7 @@ fn expand_and_range() -> TestResult {
     let mut graph = OnnxGraph::new("expand_to");
     let x_in = input_like(&mut graph, "x", &x);
     let y = ops::expand_to(&mut graph, x_in, &[2, 3, 4], "y")?;
-    assert_eq!(y.shape.dims, fixed(&[2, 3, 4]));
+    assert_eq!(y.shape.dims().unwrap(), fixed(&[2, 3, 4]));
     graph.add_output(y);
     check(
         "expand_to",
@@ -98,7 +98,7 @@ fn expand_and_range() -> TestResult {
         let mut graph = OnnxGraph::new(case);
         let r = ops::range_i64(&mut graph, start, limit, delta, "r")?;
         let expected = Tensor::arange_step(start, limit, delta, &Device::Cpu)?;
-        assert_eq!(r.shape.dims, fixed(&[expected.dim(0)? as i64]));
+        assert_eq!(r.shape.dims().unwrap(), fixed(&[expected.dim(0)? as i64]));
         graph.add_output(r);
         check(case, &graph, &[], &expected, Tol::EXACT)?;
     }
@@ -123,13 +123,12 @@ fn causal_mask_where() -> TestResult {
     let s_in = input_like(&mut graph, "scores", &scores);
     graph.add_initializer(TensorData::scalar_f32("zero", 0.0)?);
     graph.add_initializer(TensorData::scalar_f32("neg_inf", neg)?);
-    // A rank-0 initializer (not a `Constant` node) so `Expand` can infer the output shape.
-    let one = graph.add_initializer_value(TensorData::scalar_f32("one", 1.0)?);
+    let one = ops::constant(&mut graph, TensorData::scalar_f32("one", 1.0)?, "one")?;
     let ones = ops::expand_to(&mut graph, one, &[t as i64, t as i64], "ones")?;
     let tri = ops::trilu(&mut graph, ones, 0, false, "tril")?;
     let masked = ops::equal(&mut graph, tri, "zero", "masked")?;
     let y = ops::where_cond(&mut graph, masked, "neg_inf", s_in, "y")?;
-    assert_eq!(y.shape.dims.len(), 4);
+    assert_eq!(y.shape.dims().unwrap().len(), 4);
     graph.add_output(y);
     check(
         "causal_mask_where",
@@ -180,7 +179,7 @@ fn rotary_embeddings() -> TestResult {
             ops::rope(&mut graph, x_in, "cos", "sin", "y")?
         };
         assert_eq!(
-            y.shape.dims,
+            y.shape.dims().unwrap(),
             fixed(&[b as i64, h as i64, t as i64, d as i64])
         );
         graph.add_output(y);

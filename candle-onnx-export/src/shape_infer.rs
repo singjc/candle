@@ -8,9 +8,9 @@
 
 use crate::{Dim, Shape};
 
-/// Returns the dims if the rank is known (non-empty shape).
+/// Returns the dims if the rank is known.
 pub(crate) fn known(shape: &Shape) -> Option<&[Dim]> {
-    (!shape.dims.is_empty()).then_some(shape.dims.as_slice())
+    shape.dims()
 }
 
 fn norm_axis(axis: i64, rank: usize) -> Option<usize> {
@@ -56,7 +56,8 @@ pub(crate) fn broadcast(lhs: &[Dim], rhs: &[Dim]) -> Shape {
 /// `MatMul` (numpy `matmul` semantics).
 pub(crate) fn matmul(lhs: &[Dim], rhs: &[Dim]) -> Shape {
     match (lhs.len(), rhs.len()) {
-        (0, _) | (_, 0) | (1, 1) => Shape::unknown(), // rank-0 result stays unannotated
+        (0, _) | (_, 0) => Shape::unknown(), // MatMul inputs must have rank >= 1
+        (1, 1) => Shape::scalar(),
         (1, _) => {
             let mut dims = rhs.to_vec();
             dims.remove(dims.len() - 2);
@@ -64,7 +65,9 @@ pub(crate) fn matmul(lhs: &[Dim], rhs: &[Dim]) -> Shape {
         }
         (_, 1) => Shape::from_dims(lhs[..lhs.len() - 1].to_vec()),
         (l, r) => {
-            let mut dims = broadcast(&lhs[..l - 2], &rhs[..r - 2]).dims;
+            let mut dims = broadcast(&lhs[..l - 2], &rhs[..r - 2])
+                .into_dims()
+                .unwrap_or_default();
             dims.push(lhs[l - 2].clone());
             dims.push(rhs[r - 1].clone());
             Shape::from_dims(dims)
@@ -113,7 +116,7 @@ pub(crate) fn reshape(input: &Shape, target: &[i64]) -> Shape {
         .enumerate()
         .map(|(i, &d)| match d {
             d if d > 0 => Dim::Fixed(d),
-            0 => input.dims.get(i).cloned().unwrap_or(Dim::Unknown),
+            0 => input.dim(i as i64).cloned().unwrap_or(Dim::Unknown),
             _ => Dim::Unknown,
         })
         .collect::<Vec<_>>();
@@ -379,7 +382,7 @@ pub(crate) fn conv_transpose(
 /// `Attention` (opset 24): `[b, s_q, q_heads * v_head_dim]` for 3D inputs,
 /// `[b, q_heads, s_q, v_head_dim]` for 4D inputs.
 pub(crate) fn attention(q: &Shape, v: &Shape, q_heads: i64, kv_heads: i64) -> Shape {
-    match (q.dims.as_slice(), v.dims.as_slice()) {
+    match (q.dims().unwrap_or_default(), v.dims().unwrap_or_default()) {
         ([b, s, _], [_, _, v_hidden]) => {
             let hidden = match v_hidden {
                 Dim::Fixed(n) => Dim::Fixed(n / kv_heads * q_heads),
@@ -448,11 +451,17 @@ mod tests {
     fn broadcast_and_matmul() {
         let b = Shape::from_dims([Dim::from("batch"), Dim::Fixed(1), Dim::Fixed(4)]);
         assert_eq!(
-            broadcast(&b.dims, &[Dim::Fixed(3), Dim::Fixed(4)]),
+            broadcast(b.dims().unwrap(), &[Dim::Fixed(3), Dim::Fixed(4)]),
             Shape::from_dims([Dim::from("batch"), Dim::Fixed(3), Dim::Fixed(4)])
         );
-        assert_eq!(matmul(&s(&[2, 3, 4]).dims, &s(&[4, 5]).dims), s(&[2, 3, 5]));
-        assert_eq!(matmul(&s(&[4]).dims, &s(&[2, 4, 5]).dims), s(&[2, 5]));
+        assert_eq!(
+            matmul(s(&[2, 3, 4]).dims().unwrap(), s(&[4, 5]).dims().unwrap()),
+            s(&[2, 3, 5])
+        );
+        assert_eq!(
+            matmul(s(&[4]).dims().unwrap(), s(&[2, 4, 5]).dims().unwrap()),
+            s(&[2, 5])
+        );
     }
 
     #[test]
@@ -462,8 +471,21 @@ mod tests {
         assert_eq!(squeeze(&s(&[1, 2, 1]), Some(&[-1])), s(&[1, 2]));
         assert_eq!(reduce(&s(&[2, 3, 4]), Some(&[0, -1]), false), s(&[3]));
         assert_eq!(reduce(&s(&[2, 3, 4]), None, true), s(&[1, 1, 1]));
+        // Rank-0 results are scalars, not unknown-rank shapes.
+        assert_eq!(reduce(&s(&[2, 3]), None, false), Shape::scalar());
+        assert_eq!(squeeze(&s(&[1]), None), Shape::scalar());
         assert_eq!(
-            gather(Some(&s(&[10, 4]).dims), Some(&s(&[2, 3]).dims), 0),
+            gather(Some(&[Dim::Fixed(5)]), Some(&[]), 0),
+            Shape::scalar()
+        );
+        assert_eq!(matmul(&[Dim::Fixed(4)], &[Dim::Fixed(4)]), Shape::scalar());
+        assert_eq!(reduce(&Shape::unknown(), None, false), Shape::unknown());
+        assert_eq!(
+            gather(
+                Some(s(&[10, 4]).dims().unwrap()),
+                Some(s(&[2, 3]).dims().unwrap()),
+                0
+            ),
             s(&[2, 3, 4])
         );
         assert_eq!(

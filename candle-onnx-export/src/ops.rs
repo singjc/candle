@@ -105,7 +105,7 @@ pub fn linear(
     bias: Option<&str>,
     output_name: &str,
 ) -> Result<Value> {
-    if input.shape.dims.len() >= 3 {
+    if input.shape.rank().is_some_and(|rank| rank >= 3) {
         return linear_matmul(graph, input, weight, bias, output_name);
     }
     let out_features = check_linear_params(graph, weight, bias)?;
@@ -116,8 +116,8 @@ pub fn linear(
     }
 
     // Historical behaviour: unknown-rank inputs are labelled with a `batch` leading dimension.
-    let leading = match input.shape.dims.as_slice() {
-        [first, _] => first.clone(),
+    let leading = match input.shape.dims() {
+        Some([first, _]) => first.clone(),
         _ => Dim::Symbol("batch".into()),
     };
     let output = Value::new(
@@ -154,7 +154,7 @@ pub fn linear_matmul(
     )?;
 
     let mut out_shape = input.shape.clone();
-    if let Some(last) = out_shape.dims.last_mut() {
+    if let Some(last) = out_shape.dims_mut().and_then(|dims| dims.last_mut()) {
         *last = out_features;
     }
 
@@ -792,7 +792,7 @@ where
     C: Into<Operand>,
     S: Into<Operand>,
 {
-    let head_dim = match input.shape.dims.last() {
+    let head_dim = match input.shape.dim(-1) {
         Some(Dim::Fixed(d)) if d % 2 == 0 => *d,
         _ => {
             return Err(Error::InvalidGraph(format!(
@@ -852,7 +852,8 @@ where
     // Prefer exact target dims; fall back to `0`/`-1` placeholders for dynamic axes.
     let target = input
         .shape
-        .dims
+        .dims()
+        .unwrap_or_default()
         .iter()
         .enumerate()
         .map(|(i, dim)| match dim {
@@ -965,11 +966,10 @@ pub fn constant(graph: &mut OnnxGraph, tensor: TensorData, output_name: &str) ->
 
 /// Adds a `Shape` node.
 pub fn shape(graph: &mut OnnxGraph, input: Value, output_name: &str) -> Result<Value> {
-    let rank_dim = if input.shape.dims.is_empty() {
-        Dim::Unknown
-    } else {
-        Dim::Fixed(input.shape.dims.len() as i64)
-    };
+    let rank_dim = input
+        .shape
+        .rank()
+        .map_or(Dim::Unknown, |rank| Dim::Fixed(rank as i64));
     let output = Value::new(
         output_name,
         TensorElementType::Int64,
@@ -993,7 +993,7 @@ where
     let shape = shape.into();
     let out_shape = match initializer_i64(graph, &shape.name) {
         Some(target) => shape_infer::reshape(&input.shape, &target),
-        None => match shape.shape.as_ref().map(|s| s.dims.as_slice()) {
+        None => match shape.shape.as_ref().and_then(Shape::dims) {
             // A 1D shape operand of static length `n` gives an output of rank `n`.
             Some([Dim::Fixed(n)]) => Shape::from_dims(vec![Dim::Unknown; *n as usize]),
             _ => Shape::unknown(),
@@ -2395,7 +2395,7 @@ fn value_like(output_name: &str, operands: &[&Operand]) -> Value {
 }
 
 /// Best-known dims of an operand: initializer dims (exact, may be rank 0) take priority, then
-/// non-empty value metadata. `None` means the rank is unknown.
+/// value metadata. `None` means the rank is unknown.
 fn operand_shape(graph: &OnnxGraph, operand: &Operand) -> Option<Vec<Dim>> {
     if let Some(dims) = initializer_dims(graph, &operand.name) {
         return Some(dims.into_iter().map(Dim::Fixed).collect());
@@ -2403,8 +2403,8 @@ fn operand_shape(graph: &OnnxGraph, operand: &Operand) -> Option<Vec<Dim>> {
     operand
         .shape
         .as_ref()
-        .filter(|shape| !shape.dims.is_empty())
-        .map(|shape| shape.dims.clone())
+        .and_then(Shape::dims)
+        .map(<[Dim]>::to_vec)
 }
 
 fn initializer_elem_type(graph: &OnnxGraph, name: &str) -> Option<TensorElementType> {

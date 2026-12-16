@@ -17,6 +17,11 @@
 
 mod harness;
 
+/// The BERT exporter from `examples/bert`, shared so the example is tested end to end.
+#[path = "../../examples/bert/export.rs"]
+mod bert_export;
+
+mod bert;
 mod cnn;
 mod elementwise;
 mod masks;

@@ -47,6 +47,9 @@ candle-onnx-roundtrip = ["dep:candle-onnx", "candle"]
 [dev-dependencies]
 candle-core = { path = "../candle-core", package = "candle-core", version = "0.11.0" }
 candle-nn = { path = "../candle-nn", version = "0.11.0" }
+# BERT example and its parity test.
+candle-transformers = { path = "../candle-transformers", version = "0.11.0" }
+serde_json = "1.0.99"
 tempfile = "3.10"
 
 [[test]]
@@ -61,3 +64,8 @@ path = "examples/simple_mlp.rs"
 [[example]]
 name = "to_onnx_trait"
 path = "examples/to_onnx_trait.rs"
+
+[[example]]
+name = "bert"
+path = "examples/bert/main.rs"
+required-features = ["candle"]

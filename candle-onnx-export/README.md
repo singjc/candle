@@ -21,7 +21,9 @@ the relevant weights, shapes, and control-flow decisions.
   is 18; helpers that need newer operators (e.g. `attention`, opset 24) raise
   it automatically.
 - A typed graph builder with model inputs, outputs, value metadata,
-  initializers, tensor-valued attributes, and raw node insertion.
+  initializers, tensor-valued attributes, and raw node insertion. `Shape`
+  distinguishes scalars (`Shape::scalar()`, rank 0) from unknown rank
+  (`Shape::unknown()`, written without a shape annotation).
 - Op helpers that also track output shape metadata (rank plus static or
   symbolic dims), so exported graph outputs are annotated the way
   `onnx.checker` requires. See [Op coverage](#op-coverage).
@@ -319,6 +321,30 @@ impl ToOnnx for LinearRelu {
 In a real Candle model, the implementation usually also converts Candle tensors
 into ONNX initializers, then calls child layers' `to_onnx` implementations in
 the same order as `forward`.
+
+## BERT Example
+
+`examples/bert` exports `candle_transformers::models::bert::BertModel` with
+`ToOnnx`, mirroring `BertModel::forward` op for op: embeddings with dynamic
+position ids, the additive attention mask, multi-head self-attention,
+feed-forward blocks and LayerNorms. The model has symbolic `batch` and
+`sequence` axes, so one export serves any input size.
+
+```bash
+# Tiny randomly initialised BERT, no download needed:
+cargo run --example bert -- --out bert_tiny.onnx
+
+# A real checkpoint, e.g. sentence-transformers/all-MiniLM-L6-v2:
+cargo run --example bert -- --config config.json --weights model.safetensors --out minilm.onnx
+```
+
+Inputs are `input_ids`, `token_type_ids` and `attention_mask`
+(`INT64 [batch, sequence]`); the output is `last_hidden_state`
+(`FLOAT [batch, sequence, hidden]`). The parity suite runs the same exporter
+(`tests/parity/bert.rs`) against `BertModel::forward` with padding in the mask
+and two input sizes through one model. Set `CANDLE_ONNX_EXPORT_BERT_DIR` to a
+directory with `config.json` and `model.safetensors` to also check a real
+checkpoint.
 
 ## Generic Graph Builder
 

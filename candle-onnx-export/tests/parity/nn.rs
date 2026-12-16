@@ -121,7 +121,7 @@ fn linear_rank3_and_no_bias() -> TestResult {
             "y",
         )?;
         assert_eq!(
-            y.shape.dims,
+            y.shape.dims().unwrap(),
             vec![Dim::from("batch"), Dim::from("seq"), Dim::from(5usize)]
         );
         assert!(!graph.nodes().iter().any(|n| n.op_type == "Gemm"));
@@ -232,7 +232,7 @@ fn rms_norm_matches_candle() -> TestResult {
     let x_in = input_like(&mut graph, "x", &x);
     graph.add_initializer(tensor_to_initializer("norm.weight", &w)?);
     let y = ops::rms_normalization(&mut graph, x_in, "norm.weight", eps as f32, "y")?;
-    assert_eq!(y.shape.dims.len(), 3);
+    assert_eq!(y.shape.dims().unwrap().len(), 3);
     graph.add_output(y);
     check("rms_norm", &graph, &[("x", &x)], &expected, Tol::F32)
 }

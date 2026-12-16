@@ -34,26 +34,70 @@ impl Value {
     }
 }
 
-/// Tensor shape metadata.
+/// Tensor shape metadata: either a known rank with one [`Dim`] per axis, or an unknown rank.
+///
+/// A rank-0 shape ([`Shape::scalar`], or `from_dims` with no dims) is a scalar and is written to
+/// ONNX as an empty `dim` list. An unknown-rank shape ([`Shape::unknown`], also the `Default`) is
+/// written without a shape field at all. The two used to share one representation, which made
+/// scalars indistinguishable from "rank not known".
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Shape {
-    /// Shape dimensions.
-    pub dims: Vec<Dim>,
+    dims: Option<Vec<Dim>>,
 }
 
 impl Shape {
-    /// Creates a shape from dimensions.
+    /// Creates a shape of known rank from its dimensions. An empty list is a scalar.
     pub fn from_dims(dims: impl Into<Vec<Dim>>) -> Self {
-        Self { dims: dims.into() }
+        Self {
+            dims: Some(dims.into()),
+        }
+    }
+
+    /// Creates a rank-0 (scalar) shape.
+    pub fn scalar() -> Self {
+        Self::from_dims(Vec::new())
     }
 
     /// Creates an unknown-rank shape.
-    ///
-    /// An empty dimension list is always treated as *unknown rank*: graph inputs/outputs with
-    /// this shape are written without a shape annotation. Scalars therefore cannot be declared
-    /// with a rank-0 shape through this type; leave them unannotated.
     pub fn unknown() -> Self {
-        Self { dims: Vec::new() }
+        Self { dims: None }
+    }
+
+    /// The dimensions, or `None` if the rank is unknown.
+    pub fn dims(&self) -> Option<&[Dim]> {
+        self.dims.as_deref()
+    }
+
+    /// Mutable access to the dimensions, or `None` if the rank is unknown.
+    pub fn dims_mut(&mut self) -> Option<&mut Vec<Dim>> {
+        self.dims.as_mut()
+    }
+
+    /// The rank, or `None` if it is unknown.
+    pub fn rank(&self) -> Option<usize> {
+        self.dims.as_ref().map(Vec::len)
+    }
+
+    /// Whether the rank is unknown.
+    pub fn is_unknown(&self) -> bool {
+        self.dims.is_none()
+    }
+
+    /// The dimension at `axis` (negative values count from the end), if the rank is known and
+    /// `axis` is in range.
+    pub fn dim(&self, axis: i64) -> Option<&Dim> {
+        let dims = self.dims()?;
+        let axis = if axis < 0 {
+            axis + dims.len() as i64
+        } else {
+            axis
+        };
+        usize::try_from(axis).ok().and_then(|axis| dims.get(axis))
+    }
+
+    /// Consumes the shape, returning the dimensions or `None` if the rank is unknown.
+    pub fn into_dims(self) -> Option<Vec<Dim>> {
+        self.dims
     }
 }
 
@@ -496,11 +540,10 @@ fn value_to_proto(value: &Value) -> ValueInfoProto {
         r#type: Some(TypeProto {
             value: Some(type_proto::Value::TensorType(type_proto::Tensor {
                 elem_type: value.elem_type.as_i32(),
-                // An empty `Shape` means "unknown rank" (see `Shape::unknown`). Omitting the shape
-                // field is the only valid ONNX encoding for that; an empty `dim` list would
-                // declare a rank-0 scalar and fail shape inference downstream.
-                shape: (!value.shape.dims.is_empty()).then(|| TensorShapeProto {
-                    dim: value.shape.dims.iter().map(dim_to_proto).collect(),
+                // Unknown rank is encoded by omitting the shape field; an empty `dim` list
+                // declares a rank-0 scalar.
+                shape: value.shape.dims().map(|dims| TensorShapeProto {
+                    dim: dims.iter().map(dim_to_proto).collect(),
                 }),
             })),
             denotation: String::new(),
