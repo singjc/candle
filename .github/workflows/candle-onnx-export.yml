@@ -1,0 +1,115 @@
+name: candle-onnx-export
+
+# candle-onnx-export is excluded from the workspace (like candle-onnx), so the main
+# `cargo test --workspace` jobs never build it. This workflow builds, lints and tests it
+# standalone, including numerical parity against ONNX Runtime and onnx.checker validation.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "candle-onnx-export/**"
+      - "candle-core/**"
+      - "candle-nn/**"
+      - "candle-onnx/**"
+      - ".github/workflows/candle-onnx-export.yml"
+  pull_request:
+    paths:
+      - "candle-onnx-export/**"
+      - "candle-core/**"
+      - "candle-nn/**"
+      - "candle-onnx/**"
+      - ".github/workflows/candle-onnx-export.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # The repo's .cargo/config.toml builds with `-C target-cpu=native`. Combined with
+  # rust-cache, artifacts built on one runner CPU (e.g. AVX-512) get restored on
+  # another and proc-macros die with SIGILL. Portable codegen keeps the cache valid.
+  RUSTFLAGS: ""
+
+defaults:
+  run:
+    working-directory: candle-onnx-export
+
+jobs:
+  lint:
+    name: Rustfmt + Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: candle-onnx-export
+      - run: cargo fmt --all -- --check
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (no default features, candle-free)
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: Rustdoc (deny warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --no-deps
+          cargo doc --no-deps --no-default-features
+      - name: Install protoc (for candle-onnx)
+        working-directory: .
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Clippy (parity backends)
+        run: cargo clippy --all-targets --features ort-parity,candle-onnx-roundtrip -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macOS-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Remove cargo config (macOS ring crate fix)
+        if: runner.os == 'macOS'
+        working-directory: .
+        run: rm -f .cargo/config.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: candle-onnx-export
+      - name: Structural tests + doctests
+        run: cargo test
+      - name: Structural tests without candle
+        run: cargo test --no-default-features --lib --test onnx_build
+
+  parity:
+    name: Parity (ONNX Runtime, candle-onnx) + onnx.checker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: candle-onnx-export
+      - name: Cache ONNX Runtime binaries
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ort-${{ runner.os }}-${{ hashFiles('candle-onnx-export/Cargo.toml') }}
+      - name: Install protoc (for the candle-onnx round-trip backend)
+        working-directory: .
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Parity tests (candle vs ONNX Runtime and candle-onnx)
+        env:
+          CANDLE_ONNX_EXPORT_DUMP_DIR: ${{ runner.temp }}/onnx-models
+        run: cargo test --features ort-parity,candle-onnx-roundtrip --test parity -- --nocapture
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: onnx.checker (full_check) on every exported model
+        run: |
+          python -m pip install --quiet onnx
+          python scripts/check_models.py "${{ runner.temp }}/onnx-models"
