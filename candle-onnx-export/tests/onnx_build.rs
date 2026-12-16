@@ -353,3 +353,64 @@ fn mask_and_rope_helpers_validate_and_infer_shapes() -> candle_onnx_export::Resu
     );
     Ok(())
 }
+
+#[test]
+fn recurrent_and_conv_transpose_helpers_validate_inputs() -> candle_onnx_export::Result<()> {
+    // GRU gate reorder r, z, n -> z, r, h, stacked per direction.
+    let (i, h) = (1usize, 1usize);
+    fn weights(w: &[f32]) -> ops::RnnWeights<'_> {
+        ops::RnnWeights {
+            weight_ih: w,
+            weight_hh: w,
+            bias_ih: None,
+            bias_hh: None,
+        }
+    }
+    let (fwd, bwd) = ([1.0f32, 2.0, 3.0], [4.0f32, 5.0, 6.0]);
+    let params = ops::gru_params_bidirectional_from_rzn("g", i, h, weights(&fwd), weights(&bwd))?;
+    assert_eq!(params.w.dims, vec![2, 3, 1]);
+    let w: Vec<f32> = params
+        .w
+        .raw_data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(w, vec![2.0, 1.0, 3.0, 5.0, 4.0, 6.0]);
+    assert!(params.b.is_none());
+    // Wrong weight length is reported, not silently truncated.
+    assert!(ops::gru_params_from_rzn("g", 2, h, weights(&fwd)).is_err());
+
+    let mut graph = OnnxGraph::new("convt");
+    let x = graph.add_input(
+        "x",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::Fixed(4), Dim::Fixed(7)]),
+    );
+    graph.add_initializer(TensorData::from_f32("w3", &[4, 3, 3], &[0.0; 36])?);
+    graph.add_initializer(TensorData::from_f32("w2", &[4, 3], &[0.0; 12])?);
+    assert!(
+        ops::conv_transpose1d(&mut graph, x.clone(), "w2", None, Default::default(), "bad")
+            .is_err()
+    );
+    let options = ops::ConvTransposeOptions::from_candle(1, 1, 2, 1, 2);
+    let y = ops::conv_transpose1d(&mut graph, x.clone(), "w3", None, options, "y")?;
+    // (7 - 1) * 2 + 1 + (3 - 1) + 1 - 2 = 14, channels = 3 * groups.
+    assert_eq!(
+        y.shape.dims,
+        vec![Dim::from("batch"), Dim::Fixed(6), Dim::Fixed(14)]
+    );
+
+    graph.add_initializer(TensorData::from_f32("gn.w", &[4], &[1.0; 4])?);
+    graph.add_initializer(TensorData::from_f32("gn.b", &[4], &[0.0; 4])?);
+    assert!(
+        ops::group_normalization(&mut graph, x.clone(), 3, "gn.w", "gn.b", 1e-5, "bad").is_err()
+    );
+    assert!(
+        ops::group_normalization(&mut graph, x.clone(), 2, "gn.w", "missing", 1e-5, "bad").is_err()
+    );
+    let y = ops::group_normalization(&mut graph, x.clone(), 2, "gn.w", "gn.b", 1e-5, "gn")?;
+    assert_eq!(y.shape, x.shape);
+    Ok(())
+}

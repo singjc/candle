@@ -345,6 +345,37 @@ pub(crate) fn sliding_window(
     Shape::from_dims(out)
 }
 
+/// `ConvTranspose` output dims over `[batch, channels, *spatial]` (explicit pads, no
+/// `output_shape`/`auto_pad`). `pads` uses the ONNX layout `[begin_0.., end_0..]`.
+pub(crate) fn conv_transpose(
+    input: &Shape,
+    channels: Dim,
+    kernel: &[i64],
+    pads: &[i64],
+    strides: &[i64],
+    dilations: &[i64],
+    output_padding: &[i64],
+) -> Shape {
+    let n = kernel.len();
+    let Some(dims) = known(input).filter(|dims| dims.len() == n + 2) else {
+        let mut out = vec![Dim::Unknown; n + 2];
+        out[1] = channels;
+        return Shape::from_dims(out);
+    };
+    let mut out = vec![dims[0].clone(), channels];
+    for i in 0..n {
+        out.push(match &dims[i + 2] {
+            Dim::Fixed(len) => Dim::Fixed(
+                strides[i] * (len - 1) + output_padding[i] + dilations[i] * (kernel[i] - 1) + 1
+                    - pads[i]
+                    - pads[i + n],
+            ),
+            _ => Dim::Unknown,
+        });
+    }
+    Shape::from_dims(out)
+}
+
 /// `Attention` (opset 24): `[b, s_q, q_heads * v_head_dim]` for 3D inputs,
 /// `[b, q_heads, s_q, v_head_dim]` for 4D inputs.
 pub(crate) fn attention(q: &Shape, v: &Shape, q_heads: i64, kv_heads: i64) -> Shape {

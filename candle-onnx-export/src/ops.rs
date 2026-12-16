@@ -1653,6 +1653,243 @@ pub fn global_avg_pool(graph: &mut OnnxGraph, input: Value, output_name: &str) -
     Ok(output)
 }
 
+/// Attributes for [`conv_transpose1d`] / [`conv_transpose2d`], mirroring Candle's
+/// `ConvTranspose{1,2}dConfig`. Each field holds one value per spatial axis (`N = 1` or `2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvTransposeOptions<const N: usize> {
+    /// Padding removed from both ends of each spatial axis (Candle `padding`).
+    pub padding: [i64; N],
+    /// Extra size added to one side of each output axis (Candle `output_padding`).
+    pub output_padding: [i64; N],
+    /// Strides.
+    pub strides: [i64; N],
+    /// Dilations.
+    pub dilations: [i64; N],
+    /// Number of groups (ONNX `group`).
+    pub groups: i64,
+}
+
+impl<const N: usize> Default for ConvTransposeOptions<N> {
+    fn default() -> Self {
+        Self {
+            padding: [0; N],
+            output_padding: [0; N],
+            strides: [1; N],
+            dilations: [1; N],
+            groups: 1,
+        }
+    }
+}
+
+impl<const N: usize> ConvTransposeOptions<N> {
+    /// Options equivalent to Candle's `ConvTranspose{1,2}dConfig`, which uses one value for
+    /// every spatial axis. Candle's `ConvTranspose2d` has no groups; pass `1`.
+    pub fn from_candle(
+        padding: usize,
+        output_padding: usize,
+        stride: usize,
+        dilation: usize,
+        groups: usize,
+    ) -> Self {
+        Self {
+            padding: [padding as i64; N],
+            output_padding: [output_padding as i64; N],
+            strides: [stride as i64; N],
+            dilations: [dilation as i64; N],
+            groups: groups as i64,
+        }
+    }
+}
+
+/// Adds a 1D `ConvTranspose` node, matching `candle_nn::ConvTranspose1d`.
+///
+/// `weight` is an initializer `[in_channels, out_channels / groups, kernel]` (Candle's layout,
+/// which is also ONNX's).
+pub fn conv_transpose1d(
+    graph: &mut OnnxGraph,
+    input: Value,
+    weight: &str,
+    bias: Option<&str>,
+    options: ConvTransposeOptions<1>,
+    output_name: &str,
+) -> Result<Value> {
+    conv_transpose_nd(graph, input, weight, bias, &options, output_name)
+}
+
+/// Adds a 2D `ConvTranspose` node, matching `candle_nn::ConvTranspose2d`.
+///
+/// `weight` is an initializer `[in_channels, out_channels / groups, kernel_h, kernel_w]`.
+pub fn conv_transpose2d(
+    graph: &mut OnnxGraph,
+    input: Value,
+    weight: &str,
+    bias: Option<&str>,
+    options: ConvTransposeOptions<2>,
+    output_name: &str,
+) -> Result<Value> {
+    conv_transpose_nd(graph, input, weight, bias, &options, output_name)
+}
+
+fn conv_transpose_nd<const N: usize>(
+    graph: &mut OnnxGraph,
+    input: Value,
+    weight: &str,
+    bias: Option<&str>,
+    options: &ConvTransposeOptions<N>,
+    output_name: &str,
+) -> Result<Value> {
+    for name in std::iter::once(weight).chain(bias) {
+        if !graph.has_initializer(name) {
+            return Err(Error::MissingTensor(name.to_string()));
+        }
+    }
+    let weight_dims = initializer_dims(graph, weight).unwrap_or_default();
+    if weight_dims.len() != N + 2 {
+        return Err(Error::InvalidGraph(format!(
+            "conv_transpose{N}d weight {weight} must be {}D, got {weight_dims:?}",
+            N + 2
+        )));
+    }
+    let pads = [options.padding, options.padding].concat();
+    let out_shape = shape_infer::conv_transpose(
+        &input.shape,
+        Dim::Fixed(weight_dims[1] * options.groups),
+        &weight_dims[2..],
+        &pads,
+        &options.strides,
+        &options.dilations,
+        &options.output_padding,
+    );
+    let mut inputs = vec![Operand::from(&input), Operand::named(weight)];
+    if let Some(bias) = bias {
+        inputs.push(Operand::named(bias));
+    }
+    let mut attrs = vec![
+        Attribute::ints("pads", pads),
+        Attribute::ints("strides", options.strides.to_vec()),
+        Attribute::ints("dilations", options.dilations.to_vec()),
+    ];
+    if options.output_padding.iter().any(|&p| p != 0) {
+        attrs.push(Attribute::ints(
+            "output_padding",
+            options.output_padding.to_vec(),
+        ));
+    }
+    if options.groups != 1 {
+        attrs.push(Attribute::int("group", options.groups));
+    }
+    let output = Value::new(output_name, input.elem_type, out_shape);
+    add_plain_node(graph, "ConvTranspose", &inputs, &output, attrs);
+    Ok(output)
+}
+
+/// Adds group normalization, matching `candle_nn::GroupNorm`: the channels of
+/// `[batch, channels, *spatial]` are split into `num_groups` groups, each normalized to zero
+/// mean and unit variance, then scaled and shifted per channel by `scale`/`bias`
+/// (`[channels]` initializers).
+///
+/// This is decomposed into opset-18 primitives (`Reshape`, `ReduceMean`, ...) because opset-18
+/// `GroupNormalization` takes per-group rather than per-channel scale and bias (fixed in
+/// opset 21). `input` must have a known rank and a static channel count.
+pub fn group_normalization(
+    graph: &mut OnnxGraph,
+    input: Value,
+    num_groups: i64,
+    scale: &str,
+    bias: &str,
+    epsilon: f32,
+    output_name: &str,
+) -> Result<Value> {
+    let dims = shape_infer::known(&input.shape)
+        .filter(|dims| dims.len() >= 2)
+        .map(<[Dim]>::to_vec)
+        .ok_or_else(|| {
+            Error::InvalidGraph(format!(
+                "group_normalization requires a known rank >= 2 on {}",
+                input.name
+            ))
+        })?;
+    let channels = match dims[1] {
+        Dim::Fixed(c) if num_groups > 0 && c % num_groups == 0 => c,
+        _ => {
+            return Err(Error::InvalidGraph(format!(
+                "group_normalization needs a static channel count divisible by {num_groups}"
+            )))
+        }
+    };
+    for name in [scale, bias] {
+        if initializer_dims(graph, name).as_deref() != Some(&[channels][..]) {
+            return Err(Error::InvalidGraph(format!(
+                "group_normalization {name} must be a [{channels}] initializer"
+            )));
+        }
+    }
+    let static_dims = dims
+        .iter()
+        .map(|dim| match dim {
+            Dim::Fixed(d) => Some(*d),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>();
+
+    // [b, c, *spatial] -> [b, groups, c / groups * prod(spatial)].
+    let batch = static_dims.as_ref().map_or(0, |d| d[0]);
+    let grouped_name = graph.unique_name("group_norm_grouped");
+    let grouped = reshape_to(
+        graph,
+        input.clone(),
+        &[batch, num_groups, -1],
+        &grouped_name,
+    )?;
+    let mean_name = graph.unique_name("group_norm_mean");
+    let mean = reduce_mean_axes(graph, grouped.clone(), &[-1], true, &mean_name)?;
+    let centered_name = graph.unique_name("group_norm_centered");
+    let centered = sub(graph, grouped, mean, &centered_name)?;
+    let sq_name = graph.unique_name("group_norm_sq");
+    let sq = mul(graph, centered.clone(), centered.clone(), &sq_name)?;
+    let var_name = graph.unique_name("group_norm_var");
+    let var = reduce_mean_axes(graph, sq, &[-1], true, &var_name)?;
+    let eps = scalar_f32_initializer(graph, "group_norm_eps", epsilon)?;
+    let var_eps_name = graph.unique_name("group_norm_var_eps");
+    let var_eps = add(graph, var, eps, &var_eps_name)?;
+    let std_name = graph.unique_name("group_norm_std");
+    let std = sqrt(graph, var_eps, &std_name)?;
+    let normed_name = graph.unique_name("group_norm_normed");
+    let normed = div(graph, centered, std, &normed_name)?;
+
+    // Back to the input shape: static dims when known, otherwise the runtime `Shape`.
+    let restored_name = graph.unique_name("group_norm_restored");
+    let mut restored = match &static_dims {
+        Some(target) => reshape_to(graph, normed, target, &restored_name)?,
+        None => {
+            let shape_name = graph.unique_name("group_norm_shape");
+            let input_shape = shape(graph, input.clone(), &shape_name)?;
+            reshape(graph, normed, input_shape, &restored_name)?
+        }
+    };
+    restored.shape = input.shape.clone();
+
+    // Per-channel affine: scale/bias reshaped to [c, 1, ..., 1] to broadcast over spatial axes.
+    let mut affine_dims = vec![channels];
+    affine_dims.extend(std::iter::repeat_n(1, dims.len() - 2));
+    let mut affine = Vec::with_capacity(2);
+    for (name, prefix) in [(scale, "group_norm_scale"), (bias, "group_norm_bias")] {
+        let value = Value::new(
+            name,
+            input.elem_type,
+            Shape::from_dims([Dim::Fixed(channels)]),
+        );
+        let out_name = graph.unique_name(prefix);
+        affine.push(reshape_to(graph, value, &affine_dims, &out_name)?);
+    }
+    let [scale, bias]: [Value; 2] = affine.try_into().expect("scale and bias");
+    let scaled_name = graph.unique_name("group_norm_scaled");
+    let scaled = mul(graph, restored, scale, &scaled_name)?;
+    let mut output = add(graph, scaled, bias, output_name)?;
+    output.shape = input.shape;
+    Ok(output)
+}
+
 /// Per-channel `[channels]` operands for [`batch_normalization`], usually initializers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchNormParams {
@@ -1709,15 +1946,41 @@ pub fn batch_normalization(
     Ok(output)
 }
 
-/// ONNX `LSTM` parameters converted from Candle/PyTorch layout. See [`lstm_params_from_ifgo`].
+/// ONNX recurrent (`LSTM` / `GRU`) parameters converted from Candle/PyTorch layout.
+///
+/// See [`lstm_params_from_ifgo`], [`lstm_params_bidirectional_from_ifgo`],
+/// [`gru_params_from_rzn`] and [`gru_params_bidirectional_from_rzn`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LstmParams {
-    /// `W`: `[1, 4 * hidden, input]`, gate order `i, o, f, c`.
+pub struct RnnParams {
+    /// `W`: `[num_directions, gates * hidden, input]`, in ONNX gate order.
     pub w: TensorData,
-    /// `R`: `[1, 4 * hidden, hidden]`, gate order `i, o, f, c`.
+    /// `R`: `[num_directions, gates * hidden, hidden]`, in ONNX gate order.
     pub r: TensorData,
-    /// `B`: `[1, 8 * hidden]` (`Wb` then `Rb`), present if any bias was given.
+    /// `B`: `[num_directions, 2 * gates * hidden]` (`Wb` then `Rb`), present if any bias was
+    /// given.
     pub b: Option<TensorData>,
+}
+
+/// LSTM parameters; see [`RnnParams`].
+pub type LstmParams = RnnParams;
+
+/// GRU parameters; see [`RnnParams`].
+pub type GruParams = RnnParams;
+
+/// One direction of Candle/PyTorch recurrent weights, as flat row-major `f32` slices.
+///
+/// For an LSTM these are `weight_ih [4H, I]`, `weight_hh [4H, H]`, `bias_ih [4H]` and
+/// `bias_hh [4H]`; for a GRU the leading dim is `3H`.
+#[derive(Debug, Clone, Copy)]
+pub struct RnnWeights<'a> {
+    /// Input-to-hidden weights.
+    pub weight_ih: &'a [f32],
+    /// Hidden-to-hidden weights.
+    pub weight_hh: &'a [f32],
+    /// Input-to-hidden bias.
+    pub bias_ih: Option<&'a [f32]>,
+    /// Hidden-to-hidden bias.
+    pub bias_hh: Option<&'a [f32]>,
 }
 
 /// Converts single-direction Candle/PyTorch LSTM weights to ONNX `LSTM` inputs.
@@ -1736,56 +1999,138 @@ pub fn lstm_params_from_ifgo(
     bias_ih: Option<&[f32]>,
     bias_hh: Option<&[f32]>,
 ) -> Result<LstmParams> {
-    let (i, h) = (input_size, hidden_size);
+    let weights = RnnWeights {
+        weight_ih,
+        weight_hh,
+        bias_ih,
+        bias_hh,
+    };
+    rnn_params(
+        "LSTM",
+        prefix,
+        input_size,
+        hidden_size,
+        &LSTM_GATES,
+        &[weights],
+    )
+}
+
+/// Converts a bidirectional Candle/PyTorch LSTM (two single-direction LSTMs, the second run
+/// over the reversed sequence, like PyTorch's `*_reverse` weights) to ONNX `LSTM` inputs with
+/// `num_directions = 2`. Use with `direction = Some("bidirectional")` in [`lstm`].
+pub fn lstm_params_bidirectional_from_ifgo(
+    prefix: &str,
+    input_size: usize,
+    hidden_size: usize,
+    forward: RnnWeights<'_>,
+    backward: RnnWeights<'_>,
+) -> Result<LstmParams> {
+    rnn_params(
+        "LSTM",
+        prefix,
+        input_size,
+        hidden_size,
+        &LSTM_GATES,
+        &[forward, backward],
+    )
+}
+
+/// Converts single-direction Candle/PyTorch GRU weights to ONNX `GRU` inputs.
+///
+/// Candle's `candle_nn::GRU` (like PyTorch) orders gates `r, z, n`; ONNX `GRU` orders them
+/// `z, r, h`. Tensors are named `{prefix}.W`, `{prefix}.R` and `{prefix}.B`. Use with [`gru`],
+/// which sets `linear_before_reset = 1` to match Candle's formulation.
+pub fn gru_params_from_rzn(
+    prefix: &str,
+    input_size: usize,
+    hidden_size: usize,
+    weights: RnnWeights<'_>,
+) -> Result<GruParams> {
+    rnn_params(
+        "GRU",
+        prefix,
+        input_size,
+        hidden_size,
+        &GRU_GATES,
+        &[weights],
+    )
+}
+
+/// Bidirectional variant of [`gru_params_from_rzn`] (`num_directions = 2`).
+pub fn gru_params_bidirectional_from_rzn(
+    prefix: &str,
+    input_size: usize,
+    hidden_size: usize,
+    forward: RnnWeights<'_>,
+    backward: RnnWeights<'_>,
+) -> Result<GruParams> {
+    rnn_params(
+        "GRU",
+        prefix,
+        input_size,
+        hidden_size,
+        &GRU_GATES,
+        &[forward, backward],
+    )
+}
+
+/// ONNX `i, o, f, c` taken from PyTorch `i, f, g, o`.
+const LSTM_GATES: [usize; 4] = [0, 3, 1, 2];
+/// ONNX `z, r, h` taken from PyTorch `r, z, n`.
+const GRU_GATES: [usize; 3] = [1, 0, 2];
+
+fn rnn_params(
+    kind: &str,
+    prefix: &str,
+    input_size: usize,
+    hidden_size: usize,
+    gate_order: &[usize],
+    directions: &[RnnWeights<'_>],
+) -> Result<RnnParams> {
+    let (i, h, g, d) = (input_size, hidden_size, gate_order.len(), directions.len());
     let check = |name: &str, got: usize, want: usize| {
         if got == want {
             Ok(())
         } else {
             Err(Error::InvalidGraph(format!(
-                "LSTM {name} has {got} elements, expected {want}"
+                "{kind} {name} has {got} elements, expected {want}"
             )))
         }
     };
-    check("weight_ih", weight_ih.len(), 4 * h * i)?;
-    check("weight_hh", weight_hh.len(), 4 * h * h)?;
-    if let Some(b) = bias_ih {
-        check("bias_ih", b.len(), 4 * h)?;
-    }
-    if let Some(b) = bias_hh {
-        check("bias_hh", b.len(), 4 * h)?;
-    }
-
-    // Gate blocks in ONNX order (i, o, f, c) taken from PyTorch order (i, f, g, o).
-    fn reorder(values: &[f32], block: usize) -> Vec<f32> {
-        [0usize, 3, 1, 2]
+    let reorder = |values: &[f32], block: usize| -> Vec<f32> {
+        gate_order
             .iter()
-            .flat_map(|&g| values[g * block..(g + 1) * block].iter().copied())
+            .flat_map(|&gate| values[gate * block..(gate + 1) * block].iter().copied())
             .collect()
+    };
+
+    let has_bias = directions
+        .iter()
+        .any(|dir| dir.bias_ih.is_some() || dir.bias_hh.is_some());
+    let zeros = vec![0f32; g * h];
+    let (mut w, mut r, mut b) = (Vec::new(), Vec::new(), Vec::new());
+    for dir in directions {
+        check("weight_ih", dir.weight_ih.len(), g * h * i)?;
+        check("weight_hh", dir.weight_hh.len(), g * h * h)?;
+        for bias in [dir.bias_ih, dir.bias_hh].into_iter().flatten() {
+            check("bias", bias.len(), g * h)?;
+        }
+        w.extend(reorder(dir.weight_ih, h * i));
+        r.extend(reorder(dir.weight_hh, h * h));
+        if has_bias {
+            b.extend(reorder(dir.bias_ih.unwrap_or(&zeros), h));
+            b.extend(reorder(dir.bias_hh.unwrap_or(&zeros), h));
+        }
     }
 
-    let w = TensorData::from_f32(
-        format!("{prefix}.W"),
-        &[1, 4 * h as i64, i as i64],
-        &reorder(weight_ih, h * i),
-    )?;
-    let r = TensorData::from_f32(
-        format!("{prefix}.R"),
-        &[1, 4 * h as i64, h as i64],
-        &reorder(weight_hh, h * h),
-    )?;
-    let b = if bias_ih.is_some() || bias_hh.is_some() {
-        let zeros = vec![0f32; 4 * h];
-        let mut values = reorder(bias_ih.unwrap_or(&zeros), h);
-        values.extend(reorder(bias_hh.unwrap_or(&zeros), h));
-        Some(TensorData::from_f32(
-            format!("{prefix}.B"),
-            &[1, 8 * h as i64],
-            &values,
-        )?)
-    } else {
-        None
-    };
-    Ok(LstmParams { w, r, b })
+    let (d, gh) = (d as i64, (g * h) as i64);
+    Ok(RnnParams {
+        w: TensorData::from_f32(format!("{prefix}.W"), &[d, gh, i as i64], &w)?,
+        r: TensorData::from_f32(format!("{prefix}.R"), &[d, gh, h as i64], &r)?,
+        b: has_bias
+            .then(|| TensorData::from_f32(format!("{prefix}.B"), &[d, 2 * gh], &b))
+            .transpose()?,
+    })
 }
 
 /// Adds an `LSTM` node.
@@ -1851,6 +2196,70 @@ pub fn lstm(
         vec![output.name.clone()],
     )
     .with_attr(Attribute::int("hidden_size", hidden_size));
+    if let Some(direction) = direction {
+        node = node.with_attr(Attribute::string("direction", direction));
+    }
+    graph.add_node(node);
+    Ok(output)
+}
+
+/// Adds a `GRU` node with `linear_before_reset = 1`, matching `candle_nn::GRU` (and PyTorch).
+///
+/// Expects ONNX-layout weights (gate order `z, r, h`); use [`gru_params_from_rzn`] to convert
+/// Candle weights. Returns `Y` with shape `[seq, num_directions, batch, hidden]` (layout 0).
+#[allow(clippy::too_many_arguments)]
+pub fn gru(
+    graph: &mut OnnxGraph,
+    input: Value,
+    weight: &str,
+    recurrence_weight: &str,
+    bias: Option<&str>,
+    sequence_lens: Option<&str>,
+    initial_h: Option<&str>,
+    hidden_size: i64,
+    direction: Option<&str>,
+    output_name: &str,
+) -> Result<Value> {
+    for name in [
+        Some(weight),
+        Some(recurrence_weight),
+        bias,
+        sequence_lens,
+        initial_h,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !graph.has_initializer(name) {
+            return Err(Error::MissingTensor(name.to_string()));
+        }
+    }
+    let num_directions = if direction == Some("bidirectional") {
+        2
+    } else {
+        1
+    };
+    let out_shape = shape_infer::lstm_y(&input.shape, num_directions, hidden_size);
+    let output = Value::new(output_name, input.elem_type, out_shape);
+    let mut inputs = vec![
+        input.name,
+        weight.to_string(),
+        recurrence_weight.to_string(),
+        bias.unwrap_or("").to_string(),
+        sequence_lens.unwrap_or("").to_string(),
+        initial_h.unwrap_or("").to_string(),
+    ];
+    while inputs.last().is_some_and(|value| value.is_empty()) {
+        inputs.pop();
+    }
+    let mut node = Node::new(
+        graph.unique_name("gru"),
+        "GRU",
+        inputs,
+        vec![output.name.clone()],
+    )
+    .with_attr(Attribute::int("hidden_size", hidden_size))
+    .with_attr(Attribute::int("linear_before_reset", 1));
     if let Some(direction) = direction {
         node = node.with_attr(Attribute::string("direction", direction));
     }

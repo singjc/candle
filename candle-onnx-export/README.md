@@ -54,10 +54,13 @@ pass `onnx.checker` (`full_check=True`).
 | `attention` + `AttentionOptions` | `Attention` (opset 24): MHA, GQA, causal, additive mask | scaled dot-product attention |
 | `conv1d`, `conv1d_with_options` | `Conv` (1D: padding, stride, dilation, groups) | `candle_nn::Conv1d` |
 | `conv2d` + `Conv2dOptions` | `Conv` (2D: padding, stride, dilation, groups) | `candle_nn::Conv2d` |
+| `conv_transpose1d`, `conv_transpose2d` + `ConvTransposeOptions` | `ConvTranspose` (padding, output padding, stride, dilation, groups) | `candle_nn::ConvTranspose1d` / `ConvTranspose2d` |
+| `group_normalization` | decomposed (opset 18 primitives) | `candle_nn::GroupNorm` |
 | `max_pool2d`, `avg_pool2d` | `MaxPool`, `AveragePool` (no padding) | `max_pool2d_with_stride`, `avg_pool2d_with_stride` |
 | `global_avg_pool` | `GlobalAveragePool` | `mean_keepdim` over spatial axes |
 | `batch_normalization` + `BatchNormParams` | `BatchNormalization` (inference) | `candle_nn::BatchNorm::forward_t(x, false)` |
-| `lstm` + `lstm_params_from_ifgo` | `LSTM` (forward) | `candle_nn::LSTM` |
+| `lstm` + `lstm_params_from_ifgo` / `lstm_params_bidirectional_from_ifgo` | `LSTM` (forward or bidirectional) | `candle_nn::LSTM` (bidirectional = forward + `_reverse` LSTM on the flipped sequence) |
+| `gru` + `gru_params_from_rzn` / `gru_params_bidirectional_from_rzn` | `GRU` (`linear_before_reset=1`) | `candle_nn::GRU` |
 | `reduce_sum[_axes]`, `reduce_mean[_axes]` | `ReduceSum`, `ReduceMean` (axes as input, opset 18) | `sum[_keepdim]`, `mean[_keepdim]` |
 | `reshape[_to]`, `flatten`, `transpose` | `Reshape`, `Flatten`, `Transpose` | `reshape`, `permute` |
 | `slice[_i64]` | `Slice` (negative indices, steps) | `narrow`, strided `index_select` |
@@ -83,10 +86,10 @@ exports need them:
   `[batch, seq, heads, dim]` RoPE layout (`rope_thd`), `ConstantOfShape`,
   `Max`/`Min`/`Clip`, `ReduceMax`, `Split`, `LogSoftmax`, and KV-cache
   input/output conventions.
-- CNNs: `ConvTranspose`, padded pooling, `GroupNormalization`,
-  `InstanceNormalization`, `Resize`, `Pad`.
-- Bidirectional LSTM (the raw `lstm` helper accepts a direction, but
-  `lstm_params_from_ifgo` only builds single-direction weights), `GRU`.
+- CNNs: padded pooling, `Resize`, `Pad`. (Instance norm is
+  `group_normalization` with one group per channel.)
+- Recurrent: multi-layer stacks (chain single-layer helpers), initial
+  states for `GRU`/`LSTM` from candle state tensors, and `Y_h`/`Y_c` outputs.
 
 ### Non-goals
 
@@ -163,7 +166,7 @@ cargo test --features candle-onnx-roundtrip --test parity
 ```
 
 Tolerances are bit-exact for data movement, `atol=1e-5, rtol=1e-4` for most f32
-graphs, and `1e-4/1e-3` for LSTM and the transformer block. Graphs that
+graphs, and `1e-4/1e-3` for LSTM, GRU and the transformer block. Graphs that
 candle-onnx cannot evaluate correctly yet, even though ONNX Runtime and
 `onnx.checker` accept them, are listed with reasons in
 `CANDLE_ONNX_KNOWN_ISSUES` in `tests/parity/harness.rs`.

@@ -478,3 +478,226 @@ fn attention_opset24() -> TestResult {
     }
     Ok(())
 }
+
+/// Random PyTorch-layout weights for one recurrent direction with `gates` gate blocks.
+struct RnnDir {
+    w_ih: Tensor,
+    w_hh: Tensor,
+    b_ih: Tensor,
+    b_hh: Tensor,
+}
+
+impl RnnDir {
+    fn new(gates: usize, input: usize, hidden: usize, seed: u64) -> candle_core::Result<Self> {
+        Ok(Self {
+            w_ih: det_tensor(&[gates * hidden, input], seed, 0.5)?,
+            w_hh: det_tensor(&[gates * hidden, hidden], seed + 1, 0.5)?,
+            b_ih: det_tensor(&[gates * hidden], seed + 2, 0.2)?,
+            b_hh: det_tensor(&[gates * hidden], seed + 3, 0.2)?,
+        })
+    }
+
+    fn var_builder(&self, suffix: &str) -> VarBuilder<'static> {
+        let tensors = HashMap::from([
+            (format!("weight_ih_l0{suffix}"), self.w_ih.clone()),
+            (format!("weight_hh_l0{suffix}"), self.w_hh.clone()),
+            (format!("bias_ih_l0{suffix}"), self.b_ih.clone()),
+            (format!("bias_hh_l0{suffix}"), self.b_hh.clone()),
+        ]);
+        VarBuilder::from_tensors(tensors, DType::F32, &Device::Cpu)
+    }
+
+    fn flat(&self) -> candle_core::Result<[Vec<f32>; 4]> {
+        Ok([
+            self.w_ih.flatten_all()?.to_vec1()?,
+            self.w_hh.flatten_all()?.to_vec1()?,
+            self.b_ih.to_vec1()?,
+            self.b_hh.to_vec1()?,
+        ])
+    }
+}
+
+fn rnn_weights(flat: &[Vec<f32>; 4]) -> ops::RnnWeights<'_> {
+    ops::RnnWeights {
+        weight_ih: &flat[0],
+        weight_hh: &flat[1],
+        bias_ih: Some(&flat[2]),
+        bias_hh: Some(&flat[3]),
+    }
+}
+
+fn reverse_seq(x: &Tensor) -> candle_core::Result<Tensor> {
+    x.flip(&[1])
+}
+
+fn add_rnn_params(graph: &mut OnnxGraph, params: ops::RnnParams) -> (String, String, String) {
+    let names = (
+        params.w.name.clone(),
+        params.r.name.clone(),
+        params.b.as_ref().expect("bias").name.clone(),
+    );
+    graph.add_initializer(params.w);
+    graph.add_initializer(params.r);
+    graph.add_initializer(params.b.expect("bias"));
+    names
+}
+
+/// `[seq, 2, batch, hidden]` -> `[batch, seq, 2 * hidden]` (forward features, then backward).
+fn bidirectional_to_batch_major(
+    graph: &mut OnnxGraph,
+    y: candle_onnx_export::Value,
+    dims: (usize, usize, usize),
+) -> candle_onnx_export::Result<candle_onnx_export::Value> {
+    let (batch, seq, hidden) = dims;
+    let y = ops::transpose(graph, y, &[2, 0, 1, 3], "y_batch_major")?;
+    ops::reshape_to(
+        graph,
+        y,
+        &[batch as i64, seq as i64, 2 * hidden as i64],
+        "y",
+    )
+}
+
+/// PyTorch-style bidirectional LSTM: a forward LSTM plus a `_reverse` LSTM run over the
+/// reversed sequence, concatenated on the feature axis.
+#[test]
+fn bidirectional_lstm_matches_candle() -> TestResult {
+    let (batch, seq, input_size, hidden) = (2usize, 5usize, 3usize, 4usize);
+    let x = det_tensor(&[batch, seq, input_size], 110, 1.5)?;
+    let (fwd, bwd) = (
+        RnnDir::new(4, input_size, hidden, 111)?,
+        RnnDir::new(4, input_size, hidden, 115)?,
+    );
+
+    let lstm_f = candle_nn::lstm(input_size, hidden, Default::default(), fwd.var_builder(""))?;
+    let backward_cfg = candle_nn::LSTMConfig {
+        direction: candle_nn::rnn::Direction::Backward,
+        ..Default::default()
+    };
+    let lstm_b = candle_nn::lstm(
+        input_size,
+        hidden,
+        backward_cfg,
+        bwd.var_builder("_reverse"),
+    )?;
+    let y_f = lstm_f.states_to_tensor(&lstm_f.seq(&x)?)?;
+    let y_b = reverse_seq(&lstm_b.states_to_tensor(&lstm_b.seq(&reverse_seq(&x)?)?)?)?;
+    let expected = Tensor::cat(&[y_f, y_b], 2)?;
+
+    let (ff, bf) = (fwd.flat()?, bwd.flat()?);
+    let params = ops::lstm_params_bidirectional_from_ifgo(
+        "bilstm",
+        input_size,
+        hidden,
+        rnn_weights(&ff),
+        rnn_weights(&bf),
+    )?;
+    assert_eq!(params.w.dims, vec![2, 4 * hidden as i64, input_size as i64]);
+
+    let mut graph = OnnxGraph::new("lstm_bidirectional");
+    let x_in = input_like(&mut graph, "x", &x);
+    let (w, r, b) = add_rnn_params(&mut graph, params);
+    let x_t = ops::transpose(&mut graph, x_in, &[1, 0, 2], "x_seq_major")?;
+    let y = ops::lstm(
+        &mut graph,
+        x_t,
+        &w,
+        &r,
+        Some(&b),
+        None,
+        None,
+        None,
+        hidden as i64,
+        Some("bidirectional"),
+        "lstm_y",
+    )?;
+    let y = bidirectional_to_batch_major(&mut graph, y, (batch, seq, hidden))?;
+    graph.add_output(y);
+    check(
+        "lstm_bidirectional",
+        &graph,
+        &[("x", &x)],
+        &expected,
+        Tol::LOOSE,
+    )
+}
+
+/// `candle_nn::GRU` vs ONNX `GRU` (`linear_before_reset = 1`), forward and bidirectional.
+#[test]
+fn gru_matches_candle() -> TestResult {
+    let (batch, seq, input_size, hidden) = (2usize, 6usize, 3usize, 5usize);
+    let x = det_tensor(&[batch, seq, input_size], 120, 1.5)?;
+    let (fwd, bwd) = (
+        RnnDir::new(3, input_size, hidden, 121)?,
+        RnnDir::new(3, input_size, hidden, 125)?,
+    );
+    let gru_f = candle_nn::gru(input_size, hidden, Default::default(), fwd.var_builder(""))?;
+    let gru_b = candle_nn::gru(input_size, hidden, Default::default(), bwd.var_builder(""))?;
+    // `GRU::states_to_tensor` concatenates (unlike `LSTM`, which stacks): [batch, seq * hidden].
+    let y_f = gru_f
+        .states_to_tensor(&gru_f.seq(&x)?)?
+        .reshape((batch, seq, hidden))?;
+    let y_b = gru_b
+        .states_to_tensor(&gru_b.seq(&reverse_seq(&x)?)?)?
+        .reshape((batch, seq, hidden))?;
+    let y_b = reverse_seq(&y_b)?;
+    let (ff, bf) = (fwd.flat()?, bwd.flat()?);
+
+    // Forward only.
+    let params = ops::gru_params_from_rzn("gru", input_size, hidden, rnn_weights(&ff))?;
+    let mut graph = OnnxGraph::new("gru_forward");
+    let x_in = input_like(&mut graph, "x", &x);
+    let (w, r, b) = add_rnn_params(&mut graph, params);
+    let x_t = ops::transpose(&mut graph, x_in, &[1, 0, 2], "x_seq_major")?;
+    let y = ops::gru(
+        &mut graph,
+        x_t,
+        &w,
+        &r,
+        Some(&b),
+        None,
+        None,
+        hidden as i64,
+        None,
+        "gru_y",
+    )?;
+    let y = ops::squeeze_axes(&mut graph, y, &[1], "gru_y_squeezed")?;
+    let y = ops::transpose(&mut graph, y, &[1, 0, 2], "y")?;
+    graph.add_output(y);
+    check("gru_forward", &graph, &[("x", &x)], &y_f, Tol::LOOSE)?;
+
+    // Bidirectional.
+    let params = ops::gru_params_bidirectional_from_rzn(
+        "bigru",
+        input_size,
+        hidden,
+        rnn_weights(&ff),
+        rnn_weights(&bf),
+    )?;
+    let mut graph = OnnxGraph::new("gru_bidirectional");
+    let x_in = input_like(&mut graph, "x", &x);
+    let (w, r, b) = add_rnn_params(&mut graph, params);
+    let x_t = ops::transpose(&mut graph, x_in, &[1, 0, 2], "x_seq_major")?;
+    let y = ops::gru(
+        &mut graph,
+        x_t,
+        &w,
+        &r,
+        Some(&b),
+        None,
+        None,
+        hidden as i64,
+        Some("bidirectional"),
+        "gru_y",
+    )?;
+    let y = bidirectional_to_batch_major(&mut graph, y, (batch, seq, hidden))?;
+    graph.add_output(y);
+    let expected = Tensor::cat(&[y_f, y_b], 2)?;
+    check(
+        "gru_bidirectional",
+        &graph,
+        &[("x", &x)],
+        &expected,
+        Tol::LOOSE,
+    )
+}
